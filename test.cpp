@@ -1,0 +1,431 @@
+// Tests for the C++ bindings. These check that the bindings faithfully
+// expose xitdb, not xitdb itself, which has its own tests.
+//
+//   zig build test
+
+#include "xitdb.hpp"
+
+#include <cstdio>
+#include <functional>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace xitdb;
+
+static int failures = 0;
+
+#define CHECK(cond)                                                                   \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            std::cerr << __FILE__ << ":" << __LINE__ << ": CHECK(" #cond ") failed\n"; \
+            failures++;                                                               \
+        }                                                                             \
+    } while (0)
+
+// checks that `expr` throws an xitdb::Error with the given name
+#define CHECK_ERROR(expr, name)                                                                     \
+    do {                                                                                            \
+        std::string thrown = "nothing";                                                             \
+        try {                                                                                       \
+            (void)(expr);                                                                           \
+        } catch (const Error &err) {                                                                \
+            thrown = err.what();                                                                    \
+        }                                                                                           \
+        if (thrown != (name)) {                                                                     \
+            std::cerr << __FILE__ << ":" << __LINE__ << ": expected " << (name) << ", got " << thrown << "\n"; \
+            failures++;                                                                             \
+        }                                                                                           \
+    } while (0)
+
+static std::vector<std::string> readAll(Iterator iter) {
+    std::vector<std::string> items;
+    for (const ReadCursor &item : iter) items.push_back(item.readBytes());
+    return items;
+}
+
+static std::vector<std::string> readAllKeys(Iterator iter) {
+    std::vector<std::string> keys;
+    for (const ReadCursor &entry : iter) keys.push_back(entry.readKeyValuePair().keyCursor.readBytes());
+    return keys;
+}
+
+using Strings = std::vector<std::string>;
+
+// runs `fn` in a transaction against a top-level history list
+static void transact(Database &db, const std::function<void(const WriteHashMap &)> &fn) {
+    const WriteArrayList history(db.rootCursor());
+    history.appendContext(history.getSlot(-1), [&](WriteCursor &cursor) { fn(WriteHashMap(cursor)); });
+}
+
+static ReadHashMap latest(Database &db) {
+    return ReadHashMap(*ReadArrayList(db.rootCursor()).getCursor(-1));
+}
+
+static void testScalars(Database &db) {
+    const std::string longText(1000, 'x');
+    const std::string withZero("a\0b", 3);
+
+    transact(db, [&](const WriteHashMap &moment) {
+        moment.put(sha1("uint"), Uint{UINT64_MAX});
+        moment.put(sha1("int"), Int{-42});
+        moment.put(sha1("float"), Float{-1.5});
+        moment.put(sha1("short"), "hello");
+        moment.put(sha1("long"), longText);
+        moment.put(sha1("zero"), withZero);
+        moment.put(sha1("empty"), "");
+        moment.put(sha1("tagged-short"), Bytes{"hi", FormatTag{'a', 'b'}});
+        moment.put(sha1("tagged-long"), Bytes{longText, FormatTag{'c', 'd'}});
+    });
+
+    const ReadHashMap moment = latest(db);
+    CHECK(moment.getCursor(sha1("uint"))->readUint() == UINT64_MAX);
+    CHECK(moment.getCursor(sha1("int"))->readInt() == -42);
+    CHECK(moment.getCursor(sha1("float"))->readFloat() == -1.5);
+    CHECK_ERROR(moment.getCursor(sha1("int"))->readUint(), "UnexpectedTag");
+    CHECK_ERROR(moment.getCursor(sha1("int"))->readBytes(), "UnexpectedTag");
+
+    // byte arrays of 8 bytes or fewer are stored inline in the slot
+    CHECK(moment.getCursor(sha1("short"))->tag() == Tag::ShortBytes);
+    CHECK(moment.getCursor(sha1("short"))->readBytes() == "hello");
+    CHECK(moment.getCursor(sha1("short"))->count() == 5);
+    CHECK(moment.getCursor(sha1("long"))->tag() == Tag::Bytes);
+    CHECK(moment.getCursor(sha1("long"))->readBytes() == longText);
+    CHECK(moment.getCursor(sha1("zero"))->readBytes() == withZero);
+    CHECK(moment.getCursor(sha1("empty"))->readBytes().empty());
+    CHECK(moment.getCursor(sha1("long"))->readBytes(1000) == longText);
+    CHECK_ERROR(moment.getCursor(sha1("long"))->readBytes(999), "StreamTooLong");
+
+    CHECK(!moment.getCursor(sha1("short"))->readBytesObject().formatTag);
+    const BytesObject taggedShort = moment.getCursor(sha1("tagged-short"))->readBytesObject();
+    CHECK(taggedShort.value == "hi");
+    CHECK((taggedShort.formatTag == FormatTag{'a', 'b'}));
+    const BytesObject taggedLong = moment.getCursor(sha1("tagged-long"))->readBytesObject();
+    CHECK(taggedLong.value == longText);
+    CHECK((taggedLong.formatTag == FormatTag{'c', 'd'}));
+
+    CHECK(!moment.getCursor(sha1("missing")));
+    CHECK(!moment.getSlot(sha1("missing")));
+}
+
+static void testHashCollections(Database &db) {
+    transact(db, [](const WriteHashMap &moment) {
+        const WriteHashMap map(moment.putCursor(sha1("map")));
+        map.putKey(sha1("a"), "a");
+        map.put(sha1("a"), Uint{1});
+        map.putKey(sha1("b"), "b");
+        map.put(sha1("b"), Uint{2});
+        CHECK(map.remove(sha1("b")));
+        CHECK(!map.remove(sha1("b")));
+
+        const WriteCountedHashMap counted(moment.putCursor(sha1("counted-map")));
+        counted.put(sha1("a"), Uint{1});
+        counted.put(sha1("b"), Uint{2});
+        counted.put(sha1("b"), Uint{3});
+        CHECK(counted.count() == 2);
+
+        const WriteHashSet set(moment.putCursor(sha1("set")));
+        set.put(sha1("a"), "a");
+        set.put(sha1("b"), "b");
+        CHECK(set.remove(sha1("a")));
+
+        const WriteCountedHashSet countedSet(moment.putCursor(sha1("counted-set")));
+        countedSet.put(sha1("a"), "a");
+        countedSet.put(sha1("a"), "a");
+        countedSet.put(sha1("b"), "b");
+        CHECK(countedSet.count() == 2);
+    });
+
+    const ReadHashMap moment = latest(db);
+
+    const ReadHashMap map(*moment.getCursor(sha1("map")));
+    CHECK(map.getCursor(sha1("a"))->readUint() == 1);
+    CHECK(map.getKeyCursor(sha1("a"))->readBytes() == "a");
+    CHECK(!map.getCursor(sha1("b")));
+    const auto pair = map.getKeyValuePair(sha1("a"));
+    CHECK(pair && pair->keyCursor.readBytes() == "a" && pair->valueCursor.readUint() == 1 && pair->hash == sha1("a"));
+    CHECK((readAllKeys(map.iterator()) == Strings{"a"}));
+
+    const ReadCountedHashMap counted(*moment.getCursor(sha1("counted-map")));
+    CHECK(counted.count() == 2);
+    CHECK(counted.getCursor(sha1("b"))->readUint() == 3);
+
+    const ReadHashSet set(*moment.getCursor(sha1("set")));
+    CHECK(!set.contains(sha1("a")));
+    CHECK(set.contains(sha1("b")));
+    CHECK(set.getCursor(sha1("b"))->readBytes() == "b");
+
+    const ReadCountedHashSet countedSet(*moment.getCursor(sha1("counted-set")));
+    CHECK(countedSet.count() == 2);
+
+    // the wrong kind of collection is an error, but a missing one is just empty
+    CHECK_ERROR(ReadArrayList(*moment.getCursor(sha1("map"))), "UnexpectedTag");
+    CHECK_ERROR(ReadCountedHashMap(*moment.getCursor(sha1("map"))), "UnexpectedTag");
+}
+
+static void testLists(Database &db) {
+    transact(db, [](const WriteHashMap &moment) {
+        const WriteArrayList list(moment.putCursor(sha1("list")));
+        for (const char *item : {"a", "b", "c", "d"}) list.append(item);
+        list.put(0, "A");
+        list.put(-1, "D");
+        list.slice(3);
+
+        const WriteLinkedArrayList other(moment.putCursor(sha1("other")));
+        other.append("y");
+        other.append("z");
+
+        const WriteLinkedArrayList linked(moment.putCursor(sha1("linked")));
+        for (const char *item : {"a", "b", "c", "d", "e"}) linked.append(item);
+        linked.insert(1, "inserted");
+        linked.remove(0);
+        linked.slice(1, 3);
+        linked.concat(other.slot());
+    });
+
+    const ReadHashMap moment = latest(db);
+
+    const ReadArrayList list(*moment.getCursor(sha1("list")));
+    CHECK(list.count() == 3);
+    CHECK((readAll(list.iterator()) == Strings{"A", "b", "c"}));
+    CHECK((readAll(list.iteratorFrom(1)) == Strings{"b", "c"}));
+    CHECK((readAll(list.iteratorFrom(-1)) == Strings{"c"}));
+    CHECK(list.getCursor(-1)->readBytes() == "c");
+    CHECK(!list.getCursor(3));
+
+    const ReadLinkedArrayList linked(*moment.getCursor(sha1("linked")));
+    CHECK((readAll(linked.iterator()) == Strings{"b", "c", "d", "y", "z"}));
+    CHECK((readAll(linked.iteratorFrom(3)) == Strings{"y", "z"}));
+    CHECK(linked.count() == 5);
+}
+
+static void testSortedCollections(Database &db) {
+    transact(db, [](const WriteHashMap &moment) {
+        const WriteSortedMap map(moment.putCursor(sha1("sorted-map")));
+        for (const char *key : {"dave", "alice", "carol", "dan", "bob", "eve"}) map.put(key, key);
+        CHECK(map.remove("eve"));
+        CHECK(!map.remove("eve"));
+
+        const WriteSortedSet set(moment.putCursor(sha1("sorted-set")));
+        for (const char *key : {"b", "c", "a", "b"}) set.put(key);
+    });
+
+    const ReadHashMap moment = latest(db);
+
+    const ReadSortedMap map(*moment.getCursor(sha1("sorted-map")));
+    CHECK(map.count() == 5);
+    CHECK((readAllKeys(map.iterator()) == Strings{"alice", "bob", "carol", "dan", "dave"}));
+    CHECK((readAllKeys(map.iteratorFrom("c")) == Strings{"carol", "dan", "dave"}));
+    CHECK((readAllKeys(map.iteratorFromIndex(3)) == Strings{"dan", "dave"}));
+    CHECK(map.getCursor("dan")->readBytes() == "dan");
+    CHECK(!map.getCursor("zed"));
+    CHECK(map.getIndexKeyValuePair(0)->keyCursor.readBytes() == "alice");
+    CHECK(map.getIndexKeyValuePair(-1)->keyCursor.readBytes() == "dave");
+    CHECK(map.rank("carol") == 2);
+    CHECK(map.rank("zed") == 5);
+
+    const ReadSortedSet set(*moment.getCursor(sha1("sorted-set")));
+    CHECK(set.count() == 3);
+    CHECK(set.contains("a"));
+    CHECK(!set.contains("d"));
+    CHECK(set.rank("c") == 2);
+    CHECK((readAllKeys(set.iterator()) == Strings{"a", "b", "c"}));
+}
+
+// the "Cloning and Undoing" section of xitdb's README
+static void testCloneAndFreeze(Database &db) {
+    const auto buildCities = [](const WriteHashMap &moment, WriteCursor *freezeWith) {
+        const WriteArrayList bigCities(moment.putCursor(sha1("big-cities")));
+        bigCities.append("New York, NY");
+        bigCities.append("Los Angeles, CA");
+
+        if (freezeWith) freezeWith->freeze();
+
+        WriteCursor citiesCursor = moment.putCursor(sha1("cities"));
+        citiesCursor.write(bigCities.slot());
+        const WriteArrayList cities(citiesCursor);
+        cities.append("Charleston, SC");
+        cities.append("Louisville, KY");
+    };
+    const auto countOf = [&](const char *key) { return ReadArrayList(*latest(db).getCursor(sha1(key))).count(); };
+
+    const WriteArrayList history(db.rootCursor());
+    const uint64_t before = history.count();
+
+    // data made in the same transaction is still mutable, so the clone's
+    // changes show up in the original
+    transact(db, [&](const WriteHashMap &moment) { buildCities(moment, nullptr); });
+    CHECK(countOf("cities") == 4);
+    CHECK(countOf("big-cities") == 4);
+
+    // undo
+    history.append(history.getSlot(static_cast<int64_t>(before) - 1));
+    CHECK(!latest(db).getCursor(sha1("cities")));
+
+    // freezing first makes the original immutable
+    history.appendContext(history.getSlot(-1), [&](WriteCursor &cursor) { buildCities(WriteHashMap(cursor), &cursor); });
+    CHECK(countOf("cities") == 4);
+    CHECK(countOf("big-cities") == 2);
+
+    CHECK_ERROR(db.freeze(), "ExpectedTxStart");
+}
+
+static void testTransactions(Database &db) {
+    const WriteArrayList history(db.rootCursor());
+    const uint64_t before = history.count();
+
+    // exceptions pass through the Zig frames between appendContext and the
+    // lambda, and abort the transaction
+    bool caught = false;
+    try {
+        history.appendContext(history.getSlot(-1), [](WriteCursor &cursor) {
+            WriteHashMap(cursor).put(sha1("doomed"), Uint{1});
+            throw std::logic_error("nope");
+        });
+    } catch (const std::logic_error &err) {
+        caught = std::string(err.what()) == "nope";
+    }
+    CHECK(caught);
+    CHECK(history.count() == before);
+    CHECK(!latest(db).getCursor(sha1("doomed")));
+
+    // so do xitdb's own errors
+    CHECK_ERROR(history.appendContext(history.getSlot(-1), [](WriteCursor &cursor) { (void)WriteArrayList(cursor); }),
+                "UnexpectedTag");
+    CHECK(history.count() == before);
+
+    // committed moments can't be changed in place, only appended to
+    CHECK_ERROR(history.putCursor(-1), "WriteNotAllowed");
+    CHECK(history.count() == before);
+}
+
+static void testStreams(Database &db) {
+    transact(db, [](const WriteHashMap &moment) {
+        WriteCursor cursor = moment.putCursor(sha1("stream"));
+        Writer writer = cursor.writer();
+        for (int i = 0; i < 5000; i++) writer.write("0123456789");
+        writer.finish(FormatTag{'s', 't'});
+        CHECK(cursor.tag() == Tag::Bytes);
+        CHECK(cursor.count() == 50000);
+    });
+
+    const ReadCursor cursor = *latest(db).getCursor(sha1("stream"));
+    CHECK(cursor.count() == 50000);
+
+    Reader reader = cursor.reader();
+    CHECK(reader.size() == 50000);
+    std::string contents;
+    char buffer[777];
+    while (const size_t n = reader.read(buffer, sizeof buffer)) contents.append(buffer, n);
+    CHECK(contents.size() == 50000);
+    CHECK(contents.compare(49990, 10, "0123456789") == 0);
+
+    reader.seek(25);
+    CHECK(reader.read(buffer, 5) == 5);
+    CHECK(std::string(buffer, 5) == "56789");
+
+    CHECK((cursor.readBytesObject().formatTag == FormatTag{'s', 't'}));
+}
+
+static void testFiles(const std::string &path, const std::string &compactPath) {
+    {
+        Database db = Database::openFile(path, [] {
+            FileOptions opts;
+            opts.truncate = true;
+            return opts;
+        }());
+        CHECK(db.header().tag == Tag::None);
+
+        testScalars(db);
+        testHashCollections(db);
+        testLists(db);
+        testSortedCollections(db);
+        testCloneAndFreeze(db);
+        testTransactions(db);
+        testStreams(db);
+
+        const Header header = db.header();
+        CHECK((header.hashId == std::array<char, 4>{'s', 'h', 'a', '1'}));
+        CHECK(header.hashSize == XITDB_HASH_SIZE);
+        CHECK(header.tag == Tag::ArrayList);
+
+        // a second, read-only instance sees committed data while the writer
+        // is still open, but can't write
+        FileOptions readOnly;
+        readOnly.readOnly = true;
+        Database reader = Database::openFile(path, readOnly);
+        CHECK(latest(reader).getCursor(sha1("uint"))->readUint() == UINT64_MAX);
+        CHECK_ERROR(WriteArrayList(reader.rootCursor()), "WriteNotAllowed");
+
+        // a second writer would have to wait for the lock
+        FileOptions nonblocking;
+        nonblocking.lockNonblocking = true;
+        CHECK_ERROR(Database::openFile(path, nonblocking), "WouldBlock");
+
+        // compaction keeps only the latest moment
+        Database compacted = db.compact(compactPath);
+        CHECK(ReadArrayList(compacted.rootCursor()).count() == 1);
+        CHECK(latest(compacted).getCursor(sha1("long"))->readBytes() == std::string(1000, 'x'));
+        CHECK(ReadArrayList(*latest(compacted).getCursor(sha1("big-cities"))).count() == 2);
+    }
+
+    // everything is still there after reopening, and can be added to
+    {
+        Database db = Database::openFile(path);
+        const uint64_t before = ReadArrayList(db.rootCursor()).count();
+        CHECK(latest(db).getCursor(sha1("int"))->readInt() == -42);
+        transact(db, [](const WriteHashMap &moment) { moment.put(sha1("int"), Int{7}); });
+        CHECK(ReadArrayList(db.rootCursor()).count() == before + 1);
+        CHECK(latest(db).getCursor(sha1("int"))->readInt() == 7);
+    }
+
+    CHECK_ERROR(Database::openFile("/nonexistent-dir/x.db"), "FileNotFound");
+
+    std::remove(path.c_str());
+    std::remove(compactPath.c_str());
+}
+
+static void testMemory() {
+    Database db = Database::openMemory();
+    testScalars(db);
+    testHashCollections(db);
+    testLists(db);
+    testSortedCollections(db);
+    testCloneAndFreeze(db);
+    testTransactions(db);
+    testStreams(db);
+
+    // an in-memory database is just bytes, and can be loaded back from them
+    const std::string bytes(db.memoryBytes());
+    Database copy = Database::openMemory(bytes);
+    CHECK(latest(copy).getCursor(sha1("int"))->readInt() == -42);
+    CHECK(ReadArrayList(copy.rootCursor()).count() == ReadArrayList(db.rootCursor()).count());
+
+    CHECK_ERROR(Database::openMemory("not a database"), "InvalidDatabase");
+
+    // without a top-level list there are no transactions: writes apply directly
+    Database plain = Database::openMemory();
+    const WriteHashMap map(plain.rootCursor());
+    map.put(sha1("a"), Uint{1});
+    CHECK(ReadHashMap(plain.rootCursor()).getCursor(sha1("a"))->readUint() == 1);
+    CHECK_ERROR(plain.compact("unused.db"), "UnexpectedTag");
+    std::remove("unused.db");
+}
+
+int main() {
+    try {
+        testFiles("test.db", "test-compact.db");
+        testMemory();
+    } catch (const std::exception &err) {
+        std::cerr << "unexpected exception: " << err.what() << "\n";
+        return 1;
+    }
+
+    if (failures) {
+        std::cerr << failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "all tests passed\n";
+    return 0;
+}

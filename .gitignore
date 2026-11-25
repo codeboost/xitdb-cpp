@@ -1,0 +1,9 @@
+zig-out/
+.zig-cache/
+build/
+*.db
+*.xdb
+cmake-build-*/
+.idea/
+.DS_Store
+.claude/settings.local.json

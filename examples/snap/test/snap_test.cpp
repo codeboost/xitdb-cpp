@@ -1,0 +1,622 @@
+// Tests for snap.
+//
+//   zig build test
+
+#include "cli.hpp"
+#include "sha1.hpp"
+#include "store.hpp"
+#include "tree.hpp"
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace snap;
+
+static int failures = 0;
+
+#define CHECK(cond)                                                                   \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            std::cerr << __FILE__ << ":" << __LINE__ << ": CHECK(" #cond ") failed\n"; \
+            failures++;                                                               \
+        }                                                                             \
+    } while (0)
+
+#define CHECK_EQ(actual, expected)                                                                   \
+    do {                                                                                             \
+        const auto &actual_ = (actual);                                                              \
+        const auto &expected_ = (expected);                                                          \
+        if (!(actual_ == expected_)) {                                                               \
+            std::cerr << __FILE__ << ":" << __LINE__ << ": CHECK_EQ(" #actual ", " #expected ") failed\n" \
+                      << "  actual:   " << actual_ << "\n"                                           \
+                      << "  expected: " << expected_ << "\n";                                        \
+            failures++;                                                                              \
+        }                                                                                            \
+    } while (0)
+
+// checks that `expr` throws an `exception`
+#define CHECK_THROWS(expr, exception)                                                          \
+    do {                                                                                       \
+        bool thrown = false;                                                                   \
+        try {                                                                                  \
+            (void)(expr);                                                                      \
+        } catch (const exception &) {                                                          \
+            thrown = true;                                                                     \
+        }                                                                                      \
+        if (!thrown) {                                                                         \
+            std::cerr << __FILE__ << ":" << __LINE__ << ": expected " #exception " from " #expr "\n"; \
+            failures++;                                                                        \
+        }                                                                                      \
+    } while (0)
+
+// utilities
+
+/// A fresh directory that is deleted at the end of the test.
+struct TempDir {
+    fs::path path;
+
+    TempDir() {
+        std::random_device random;
+        path = fs::temp_directory_path() / ("snap-test-" + std::to_string(random()) + std::to_string(random()));
+        fs::create_directories(path);
+        path = fs::canonical(path);
+    }
+    ~TempDir() {
+        std::error_code ignored;
+        fs::remove_all(path, ignored);
+    }
+    TempDir(const TempDir &) = delete;
+    TempDir &operator=(const TempDir &) = delete;
+};
+
+/// Writes `content` to `path`, creating parent directories. When `mtime`
+/// (milliseconds since the epoch) is given, it becomes the file's mtime.
+static void writeFile(const fs::path &path, const std::string &content, std::optional<int64_t> mtime = std::nullopt) {
+    using namespace std::chrono;
+    fs::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary) << content;
+    if (mtime) fs::last_write_time(path, file_clock::from_sys(sys_time<milliseconds>(milliseconds(*mtime))));
+}
+
+/// Keeps trees in an in-memory database, one per transaction.
+struct Trees {
+    xitdb::Database db = xitdb::Database::openMemory();
+
+    xitdb::ReadCursor store(const Node &node) {
+        const xitdb::WriteArrayList history(db.rootCursor());
+        history.appendContext(std::nullopt, [&](xitdb::WriteCursor &cursor) { write(cursor, node); });
+        return *history.getCursor(-1);
+    }
+};
+
+static std::string hashAt(const xitdb::ReadCursor &tree, const std::string &path) { return hex(readFile(*nodeAt(tree, path)).hash); }
+
+static std::string names(const xitdb::ReadCursor &dir) {
+    std::string result;
+    for (const auto &[name, node] : readDir(dir)) result += name + (isDir(node) ? "/ " : " ");
+    return result;
+}
+
+static std::string describe(const std::vector<Change> &changes) {
+    std::string result;
+    for (const Change &change : changes) {
+        result += change.kind == ChangeKind::Added ? "A " : change.kind == ChangeKind::Removed ? "D " : "M ";
+        result += change.path + "\n";
+    }
+    return result;
+}
+
+static int64_t utc(int year, unsigned month, unsigned day, int hour, int minute) {
+    using namespace std::chrono;
+    const sys_days date = year_month_day{std::chrono::year{year}, std::chrono::month{month}, std::chrono::day{day}};
+    return duration_cast<milliseconds>((date + hours{hour} + minutes{minute}).time_since_epoch()).count();
+}
+
+static const int64_t t0 = utc(2026, 9, 15, 10, 0);
+static const int64_t t1 = utc(2026, 9, 15, 11, 30);
+
+// sha1
+
+static void testSha1MatchesXitdbInChunksOfAnySize() {
+    std::string data;
+    for (int i = 0; i < 1000; i++) data += static_cast<char>(i * 31);
+
+    for (const size_t length : {0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 128, 1000}) {
+        for (const size_t chunk : {1, 7, 64, 1000}) {
+            Sha1 sha1;
+            for (size_t offset = 0; offset < length; offset += chunk) {
+                sha1.update(data.data() + offset, std::min(chunk, length - offset));
+            }
+            const Digest digest = sha1.finish();
+            const xitdb::Hash expected = xitdb::sha1(std::string_view(data).substr(0, length));
+            CHECK(std::equal(digest.begin(), digest.end(), expected.bytes.begin()));
+        }
+    }
+
+    Sha1 sha1;
+    sha1.update("hello", 5);
+    CHECK_EQ(hex(sha1.finish()), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
+}
+
+// tree
+
+static void testScanDescribesFilesAndDirectories() {
+    TempDir dir;
+    writeFile(dir.path / "a.txt", "hello", 1700000000000);
+    writeFile(dir.path / "sub/b.txt", "world!", 1700000001000);
+    fs::create_directories(dir.path / "empty");
+    fs::create_symlink("a.txt", dir.path / "link");
+
+    Trees trees;
+    const xitdb::ReadCursor tree = trees.store(scan(dir.path));
+
+    CHECK_EQ(names(tree), "a.txt empty/ sub/ ");
+    const FileNode a = readFile(*nodeAt(tree, "a.txt"));
+    CHECK_EQ(a.size, 5u);
+    CHECK_EQ(a.mtime, 1700000000000);
+    CHECK_EQ(hex(a.hash), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
+
+    CHECK_EQ(names(*nodeAt(tree, "empty")), "");
+    CHECK_EQ(names(*nodeAt(tree, "sub")), "b.txt ");
+    const FileNode b = readFile(*nodeAt(tree, "sub/b.txt"));
+    CHECK_EQ(b.size, 6u);
+    CHECK_EQ(b.mtime, 1700000001000);
+    CHECK_EQ(hex(b.hash), "a6794c8314ad6aeb08ed149660ee3fefbcda5e6c");
+}
+
+static void testScanOfAnUnchangedDirectoryIsThePreviousTreeItself() {
+    TempDir dir;
+    writeFile(dir.path / "same/a.txt", "hello", 1700000000000);
+    writeFile(dir.path / "changed/b.txt", "world!", 1700000001000);
+
+    Trees trees;
+    const xitdb::ReadCursor prev = trees.store(scan(dir.path));
+    const Node next = scan(dir.path, prev);
+    CHECK(std::holds_alternative<StoredNode>(next));
+    CHECK(trees.store(next).slot() == prev.slot());
+}
+
+static void testScanKeepsThePreviousNodeForDirectoriesWithoutChanges() {
+    TempDir dir;
+    writeFile(dir.path / "same/a.txt", "hello", 1700000000000);
+    writeFile(dir.path / "changed/b.txt", "world!", 1700000001000);
+    writeFile(dir.path / "changed/c.txt", "untouched", 1700000001000);
+
+    Trees trees;
+    const xitdb::ReadCursor prev = trees.store(scan(dir.path));
+    writeFile(dir.path / "changed/b.txt", "hello, world", 1700000002000);
+    const Node scanned = scan(dir.path, prev);
+
+    // only the path to the change is described
+    const DirNode &root = std::get<DirNode>(scanned);
+    CHECK(root.base == prev.slot());
+    CHECK_EQ(root.puts.size(), 1u);
+    CHECK_EQ(root.puts[0].name, "changed");
+    const DirNode &changed = std::get<DirNode>(root.puts[0].node);
+    CHECK_EQ(changed.puts.size(), 1u);
+    CHECK_EQ(changed.puts[0].name, "b.txt");
+
+    const xitdb::ReadCursor next = trees.store(scanned);
+    CHECK(next.slot() != prev.slot());
+    CHECK(nodeAt(next, "same")->slot() == nodeAt(prev, "same")->slot());
+    CHECK(nodeAt(next, "changed")->slot() != nodeAt(prev, "changed")->slot());
+    CHECK(nodeAt(next, "changed/c.txt")->slot() == nodeAt(prev, "changed/c.txt")->slot());
+    CHECK_EQ(hashAt(next, "changed/b.txt"), "b7e23ec29af22b0b4e41da31e868d57226121c84");
+
+    // and the previous tree is still what it was
+    CHECK_EQ(hashAt(prev, "changed/b.txt"), "a6794c8314ad6aeb08ed149660ee3fefbcda5e6c");
+}
+
+// Like git's index: a file whose size and mtime are unchanged is not read
+// again, so an in-place edit that preserves both keeps the previous hash.
+static void testScanTrustsSizeAndMtimeOfAPreviouslySeenFile() {
+    TempDir dir;
+    writeFile(dir.path / "a.txt", "hello", 1700000000000);
+
+    Trees trees;
+    const xitdb::ReadCursor prev = trees.store(scan(dir.path));
+    writeFile(dir.path / "a.txt", "HELLO", 1700000000000);
+    const xitdb::ReadCursor next = trees.store(scan(dir.path, prev));
+    CHECK_EQ(hashAt(next, "a.txt"), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
+}
+
+static void testScanFollowsEntriesThatAreRemovedOrChangeType() {
+    TempDir dir;
+    writeFile(dir.path / "gone.txt", "gone", 1700000000000);
+    writeFile(dir.path / "gone-dir/x.txt", "gone", 1700000000000);
+    writeFile(dir.path / "file-then-dir", "file", 1700000000000);
+    writeFile(dir.path / "dir-then-file/x.txt", "dir", 1700000000000);
+    writeFile(dir.path / "kept.txt", "kept", 1700000000000);
+
+    Trees trees;
+    const xitdb::ReadCursor prev = trees.store(scan(dir.path));
+
+    fs::remove(dir.path / "gone.txt");
+    fs::remove_all(dir.path / "gone-dir");
+    fs::remove(dir.path / "file-then-dir");
+    writeFile(dir.path / "file-then-dir/y.txt", "dir", 1700000001000);
+    fs::remove_all(dir.path / "dir-then-file");
+    writeFile(dir.path / "dir-then-file", "file", 1700000001000);
+    const xitdb::ReadCursor next = trees.store(scan(dir.path, prev));
+
+    CHECK_EQ(names(next), "dir-then-file file-then-dir/ kept.txt ");
+    CHECK_EQ(names(*nodeAt(next, "file-then-dir")), "y.txt ");
+    CHECK_EQ(readFile(*nodeAt(next, "dir-then-file")).size, 4u);
+    CHECK_EQ(names(prev), "dir-then-file/ file-then-dir gone-dir/ gone.txt kept.txt ");
+
+    const Diff result = diff(prev, next);
+    CHECK_EQ(describe(result.changes), "M dir-then-file\nM file-then-dir\nD gone-dir/\nD gone.txt\n");
+    CHECK_EQ(result.compared, 1u);
+    CHECK_EQ(result.skipped, 1u);
+}
+
+static FileNode file(uint8_t hash) {
+    FileNode node{1, 1, {}};
+    node.hash[0] = hash;
+    return node;
+}
+
+static DirNode directory(std::vector<DirNode::Entry> entries) {
+    DirNode node;
+    node.puts = std::move(entries);
+    return node;
+}
+
+static void testDiffReportsAddedRemovedAndModifiedPathsInOrder() {
+    Trees trees;
+    const xitdb::ReadCursor before = trees.store(directory({
+        {"kept.txt", file(1)},
+        {"gone.txt", file(2)},
+        {"sub", directory({{"changed.txt", file(3)}})},
+    }));
+    const xitdb::ReadCursor after = trees.store(directory({
+        {"kept.txt", file(1)},
+        {"new.txt", file(4)},
+        {"sub", directory({{"changed.txt", file(5)}})},
+        {"newdir", directory({{"inside.txt", file(6)}})},
+    }));
+
+    const Diff result = diff(before, after);
+    CHECK_EQ(describe(result.changes), "D gone.txt\nA new.txt\nA newdir/\nM sub/changed.txt\n");
+    CHECK_EQ(result.compared, 2u);
+    CHECK_EQ(result.skipped, 0u);
+}
+
+static void testNodeAtResolvesASlashSeparatedPath() {
+    Trees trees;
+    const xitdb::ReadCursor root = trees.store(directory({
+        {"a.txt", file(1)},
+        {"sub", directory({{"b.txt", file(2)}})},
+    }));
+
+    CHECK(nodeAt(root, "")->slot() == root.slot());
+    CHECK(nodeAt(root, "/")->slot() == root.slot());
+    CHECK(readFile(*nodeAt(root, "sub/b.txt")).hash == file(2).hash);
+    CHECK(readFile(*nodeAt(root, "/sub//b.txt")).hash == file(2).hash);
+    CHECK(isDir(*nodeAt(root, "sub/")));
+    CHECK(!nodeAt(root, "sub/missing.txt"));
+    CHECK(!nodeAt(root, "a.txt/not-a-dir"));
+}
+
+// store
+
+static void testTakeRecordsASnapshotThatListsAndReadsBack() {
+    TempDir work;
+    const fs::path treeDir = work.path / "tree";
+    writeFile(treeDir / "a.txt", "hello", 1700000000000);
+
+    Store store((work.path / "snap.xdb").string());
+    CHECK_EQ(store.snapshots().size(), 0u);
+    CHECK(!store.snapshot(0));
+    CHECK_EQ(store.take(treeDir, t0), 0u);
+
+    const std::vector<Snapshot> all = store.snapshots();
+    CHECK_EQ(all.size(), 1u);
+    CHECK_EQ(all[0].id, 0u);
+    CHECK_EQ(all[0].root, treeDir.string());
+    CHECK_EQ(all[0].takenAt, t0);
+
+    const FileNode a = readFile(*nodeAt(store.snapshot(0)->tree, "a.txt"));
+    CHECK_EQ(a.size, 5u);
+    CHECK_EQ(a.mtime, 1700000000000);
+    CHECK_EQ(hex(a.hash), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
+    CHECK(!store.snapshot(1));
+}
+
+/// 30 directories with 20 files each.
+static void writeGrid(const fs::path &dir) {
+    for (int d = 0; d < 30; d++) {
+        for (int f = 0; f < 20; f++) {
+            char name[32];
+            std::snprintf(name, sizeof name, "dir%02d/file%02d.txt", d, f);
+            writeFile(dir / name, "content " + std::to_string(d) + "/" + std::to_string(f), 1700000000000);
+        }
+    }
+}
+
+static void testARepeatSnapshotOfAnUnchangedTreeBarelyGrowsTheDatabase() {
+    TempDir work;
+    const fs::path treeDir = work.path / "tree";
+    const fs::path dbFile = work.path / "snap.xdb";
+    writeGrid(treeDir);
+
+    uintmax_t sizeAfterFirst = 0;
+    {
+        Store store(dbFile.string());
+        store.take(treeDir, t0);
+    }
+    sizeAfterFirst = fs::file_size(dbFile);
+    {
+        Store store(dbFile.string());
+        store.take(treeDir, t0);
+    }
+    // the first snapshot stores the whole tree
+    CHECK(sizeAfterFirst > 100000);
+    // the second only points at the first
+    CHECK(fs::file_size(dbFile) - sizeAfterFirst < 1024);
+}
+
+static void testDiffBetweenSnapshotsReportsTheChangeAndSkipsSharedSubtrees() {
+    TempDir work;
+    const fs::path treeDir = work.path / "tree";
+    writeGrid(treeDir);
+
+    Store store((work.path / "snap.xdb").string());
+    store.take(treeDir, t0);
+    writeFile(treeDir / "dir07/file03.txt", "edited", 1700000009000);
+    store.take(treeDir, t0);
+
+    const Diff result = diff(store.snapshot(0)->tree, store.snapshot(1)->tree);
+    CHECK_EQ(describe(result.changes), "M dir07/file03.txt\n");
+    CHECK_EQ(result.compared, 2u);
+    // 29 other directories, and the 19 other files of dir07
+    CHECK_EQ(result.skipped, 48u);
+}
+
+static void testTakeRejectsAPathThatIsNotADirectory() {
+    TempDir work;
+    writeFile(work.path / "file.txt", "not a dir");
+
+    Store store((work.path / "snap.xdb").string());
+    CHECK_THROWS(store.take(work.path / "file.txt"), std::invalid_argument);
+    CHECK_THROWS(store.take(work.path / "missing"), std::invalid_argument);
+    CHECK_EQ(store.snapshots().size(), 0u);
+}
+
+static void testPreviousSnapshotIsTheLatestEarlierSnapshotOfTheSameRoot() {
+    TempDir work;
+    writeFile(work.path / "a/a.txt", "hello", 1700000000000);
+    writeFile(work.path / "b/b.txt", "world!", 1700000001000);
+
+    Store store((work.path / "snap.xdb").string());
+    store.take(work.path / "a", t0);
+    store.take(work.path / "b", t0);
+    store.take(work.path / "a", t1);
+    // skips the snapshot of b in between
+    CHECK_EQ(store.previousSnapshot(2)->id, 0u);
+    // b has no earlier snapshot
+    CHECK(!store.previousSnapshot(1));
+    CHECK(!store.previousSnapshot(0));
+    CHECK(!store.previousSnapshot(3));
+}
+
+static void testAReadOnlyStoreReadsWhileAnotherOneHoldsTheWriteLock() {
+    TempDir work;
+    writeFile(work.path / "tree/a.txt", "hello", 1700000000000);
+    const std::string dbFile = (work.path / "snap.xdb").string();
+
+    // a database that doesn't exist yet has no snapshots, and stays that way
+    CHECK_EQ(Store(dbFile, Store::Mode::ReadOnly).snapshots().size(), 0u);
+    CHECK(!fs::exists(dbFile));
+
+    Store writer(dbFile);
+    writer.take(work.path / "tree", t0);
+    Store reader(dbFile, Store::Mode::ReadOnly);
+    CHECK_EQ(reader.snapshots().size(), 1u);
+    CHECK_THROWS(reader.take(work.path / "tree", t0), std::logic_error);
+}
+
+// cli
+
+struct Result {
+    int code;
+    std::string output;
+};
+
+static Result run(const std::vector<std::string> &args, std::optional<int64_t> now = std::nullopt) {
+    std::ostringstream out;
+    const int code = snap::run(args, out, out, now);
+    return {code, out.str()};
+}
+
+#define CHECK_RUN(result, expectedCode, expectedOutput) \
+    do {                                                \
+        const Result result_ = (result);                \
+        CHECK_EQ(result_.output, (expectedOutput));     \
+        CHECK_EQ(result_.code, (expectedCode));         \
+    } while (0)
+
+static void testTakeThenListShowsTheSnapshot() {
+    TempDir work;
+    const std::string treeDir = (work.path / "tree").string();
+    const std::string db = (work.path / "snap.xdb").string();
+    writeFile(work.path / "tree/a.txt", "hello", 1700000000000);
+
+    CHECK_RUN(run({"--db", db, "take", treeDir}, t0), 0, "Snapshot 0 of " + treeDir + "\n");
+    CHECK_RUN(run({"--db", db, "list"}), 0, "0  2026-09-15T10:00:00.000Z  " + treeDir + "\n");
+}
+
+static void testLsListsADirectoryInsideASnapshot() {
+    TempDir work;
+    const fs::path treeDir = work.path / "tree";
+    const std::string db = (work.path / "snap.xdb").string();
+    writeFile(treeDir / "a.txt", "hello", 1700000000000);
+    writeFile(treeDir / "sub/b.txt", "world!", 1700000001000);
+
+    CHECK_RUN(run({"--db", db, "ls"}), 1, "No snapshot yet\n");
+    run({"--db", db, "take", treeDir.string()}, t0);
+    writeFile(treeDir / "sub/c.txt", "hello, world", 1700000002123);
+    run({"--db", db, "take", treeDir.string()}, t1);
+
+    // defaults to the root of the latest snapshot
+    CHECK_RUN(run({"--db", db, "ls"}), 0,
+              "         5  2023-11-14T22:13:20.000Z  a.txt\n"
+              "         -                            sub/\n");
+    CHECK_RUN(run({"--db", db, "ls", "sub"}), 0,
+              "         6  2023-11-14T22:13:21.000Z  b.txt\n"
+              "        12  2023-11-14T22:13:22.123Z  c.txt\n");
+    // --at selects an older snapshot
+    CHECK_RUN(run({"--db", db, "ls", "--at", "0", "sub"}), 0, "         6  2023-11-14T22:13:21.000Z  b.txt\n");
+    // a file is listed by itself
+    CHECK_RUN(run({"--db", db, "ls", "sub/b.txt"}), 0, "         6  2023-11-14T22:13:21.000Z  sub/b.txt\n");
+    // a missing path or snapshot is an error
+    CHECK_RUN(run({"--db", db, "ls", "sub/nope.txt"}), 1, "No such path: sub/nope.txt\n");
+    CHECK_RUN(run({"--db", db, "ls", "--at", "7"}), 1, "No snapshot 7\n");
+    CHECK_RUN(run({"--db", db, "ls", "--at", "latest"}), 1, "No snapshot latest\n");
+}
+
+static void writeThreeFiles(const fs::path &treeDir) {
+    writeFile(treeDir / "a.txt", "hello", 1700000000000);
+    writeFile(treeDir / "sub/b.txt", "world!", 1700000001000);
+    writeFile(treeDir / "keep/k.txt", "kept", 1700000001000);
+}
+
+static void addModifyAndRemove(const fs::path &treeDir) {
+    fs::remove(treeDir / "a.txt");
+    writeFile(treeDir / "new.txt", "new", 1700000003000);
+    writeFile(treeDir / "sub/b.txt", "hello, world", 1700000002000);
+}
+
+static void testDiffPrintsChangesAndASummaryOfTheComparison() {
+    TempDir work;
+    const fs::path treeDir = work.path / "tree";
+    const std::string db = (work.path / "snap.xdb").string();
+    writeThreeFiles(treeDir);
+    run({"--db", db, "take", treeDir.string()}, t0);
+    addModifyAndRemove(treeDir);
+    run({"--db", db, "take", treeDir.string()}, t1);
+
+    CHECK_RUN(run({"--db", db, "diff", "0", "1"}), 0,
+              "D  a.txt\n"
+              "A  new.txt\n"
+              "M  sub/b.txt\n"
+              "3 changes. Compared 2 directories, skipped 1 shared subtree.\n");
+    CHECK_RUN(run({"--db", db, "diff", "1", "1"}), 0, "No changes. Compared 0 directories, skipped 1 shared subtree.\n");
+    CHECK_RUN(run({"--db", db, "diff", "0", "7"}), 1, "No snapshot 7\n");
+    CHECK_RUN(run({"--db", db, "diff", "x", "1"}), 1, "No snapshot x\n");
+}
+
+static void testAnUnknownOrIncompleteCommandPrintsUsage() {
+    TempDir work;
+    const std::string db = (work.path / "snap.xdb").string();
+    const std::string expected = std::string(usage) + "\n";
+
+    CHECK_RUN(run({"--db", db, "frobnicate"}), 2, expected);
+    CHECK_RUN(run({"--db", db}), 2, expected);
+    CHECK_RUN(run({"--db", db, "diff", "0"}), 2, expected);
+    // usage does not create a database, and neither does reading
+    CHECK_RUN(run({"--db", db, "list"}), 0, "");
+    CHECK(!fs::exists(db));
+}
+
+static void testTakeOfAMissingDirectoryIsAnError() {
+    TempDir work;
+    const std::string db = (work.path / "snap.xdb").string();
+    const std::string missing = (work.path / "nope").string();
+
+    CHECK_RUN(run({"--db", db, "take", missing}), 1, "Not a directory: " + missing + "\n");
+    // nothing was recorded
+    CHECK_RUN(run({"--db", db, "list"}), 0, "");
+}
+
+// The Clojure version of snap writes databases whose header says "clj1",
+// and whose layout is different.
+static void testADatabaseWrittenByAnotherProgramIsRefusedAndLeftAlone() {
+    TempDir work;
+    const std::string db = (work.path / "other.xdb").string();
+    writeFile(work.path / "tree/a.txt", "hello", 1700000000000);
+    {
+        xitdb::FileOptions options;
+        options.hashId = {'c', 'l', 'j', '1'};
+        xitdb::Database other = xitdb::Database::openFile(db, options);
+        const xitdb::WriteArrayList history(other.rootCursor());
+        history.appendContext(std::nullopt, [](xitdb::WriteCursor &cursor) { cursor.write("not a snapshot"); });
+    }
+    const uintmax_t size = fs::file_size(db);
+
+    const std::string expected = db + " was written by another program (its hash id is \"clj1\", not \"sha1\"). "
+                                      "Choose another file with --db or $SNAP_DB.\n";
+    CHECK_RUN(run({"--db", db, "take", (work.path / "tree").string()}), 1, expected);
+    CHECK_RUN(run({"--db", db, "list"}), 1, expected);
+    CHECK_EQ(fs::file_size(db), size);
+}
+
+static void testTakeSummarizesChangesSinceThePreviousSnapshotOfTheSameDirectory() {
+    TempDir work;
+    const fs::path treeDir = work.path / "tree";
+    const std::string db = (work.path / "snap.xdb").string();
+    writeThreeFiles(treeDir);
+    run({"--db", db, "take", treeDir.string()}, t0);
+    addModifyAndRemove(treeDir);
+
+    // counts by kind of change, then the comparison stats
+    CHECK_RUN(run({"--db", db, "take", treeDir.string()}, t1), 0,
+              "Snapshot 1 of " + treeDir.string() +
+                  "\n"
+                  "Since snapshot 0: 1 added, 1 modified, 1 removed. "
+                  "Compared 2 directories, skipped 1 shared subtree.\n");
+    // an unchanged tree says so
+    CHECK_RUN(run({"--db", db, "take", treeDir.string()}, t1), 0,
+              "Snapshot 2 of " + treeDir.string() +
+                  "\n"
+                  "Since snapshot 1: no changes. "
+                  "Compared 0 directories, skipped 1 shared subtree.\n");
+    // and the first snapshot still has the file that was deleted since
+    CHECK_RUN(run({"--db", db, "ls", "--at", "0", "a.txt"}), 0, "         5  2023-11-14T22:13:20.000Z  a.txt\n");
+}
+
+int main() {
+    try {
+        testSha1MatchesXitdbInChunksOfAnySize();
+
+        testScanDescribesFilesAndDirectories();
+        testScanOfAnUnchangedDirectoryIsThePreviousTreeItself();
+        testScanKeepsThePreviousNodeForDirectoriesWithoutChanges();
+        testScanTrustsSizeAndMtimeOfAPreviouslySeenFile();
+        testScanFollowsEntriesThatAreRemovedOrChangeType();
+        testDiffReportsAddedRemovedAndModifiedPathsInOrder();
+        testNodeAtResolvesASlashSeparatedPath();
+
+        testTakeRecordsASnapshotThatListsAndReadsBack();
+        testARepeatSnapshotOfAnUnchangedTreeBarelyGrowsTheDatabase();
+        testDiffBetweenSnapshotsReportsTheChangeAndSkipsSharedSubtrees();
+        testTakeRejectsAPathThatIsNotADirectory();
+        testPreviousSnapshotIsTheLatestEarlierSnapshotOfTheSameRoot();
+        testAReadOnlyStoreReadsWhileAnotherOneHoldsTheWriteLock();
+
+        testTakeThenListShowsTheSnapshot();
+        testLsListsADirectoryInsideASnapshot();
+        testDiffPrintsChangesAndASummaryOfTheComparison();
+        testAnUnknownOrIncompleteCommandPrintsUsage();
+        testTakeOfAMissingDirectoryIsAnError();
+        testADatabaseWrittenByAnotherProgramIsRefusedAndLeftAlone();
+        testTakeSummarizesChangesSinceThePreviousSnapshotOfTheSameDirectory();
+    } catch (const std::exception &error) {
+        std::cerr << "unexpected exception: " << error.what() << "\n";
+        return 1;
+    }
+
+    if (failures > 0) {
+        std::cerr << failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "all tests passed\n";
+    return 0;
+}

@@ -1,0 +1,117 @@
+// Directory trees: scanning them, storing them, and comparing stored ones.
+//
+// In the database, a tree node is one of two collections, told apart by
+// the tag of its slot:
+//
+//   directory   SortedMap   name -> node
+//   file        HashMap     "size"  -> uint
+//                           "mtime" -> int, milliseconds since the epoch
+//                           "hash"  -> the 20 bytes of the content's sha1
+#ifndef SNAP_TREE_HPP
+#define SNAP_TREE_HPP
+
+#include "sha1.hpp"
+#include "xitdb.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace snap {
+
+// A scan produces a tree in memory that describes only what has to be
+// written. Whatever is unchanged since the previous snapshot is
+// represented by the slot where the previous snapshot stored it.
+
+/// A subtree that the previous snapshot already has.
+struct StoredNode {
+    xitdb::Slot slot;
+};
+
+/// A file that is new, or whose size or mtime changed.
+struct FileNode {
+    uint64_t size;
+    int64_t mtime;
+    Digest hash;
+};
+
+/// A directory that is new, or that has changes somewhere inside it.
+struct DirNode {
+    struct Entry;
+
+    /// The previous snapshot's version of this directory, if it had one.
+    /// `puts` and `removes` are then the difference from it. Otherwise
+    /// `puts` has every entry.
+    std::optional<xitdb::Slot> base;
+    std::vector<Entry> puts;
+    std::vector<std::string> removes;
+};
+
+using Node = std::variant<StoredNode, FileNode, DirNode>;
+
+struct DirNode::Entry {
+    std::string name;
+    Node node;
+};
+
+/// Describes directory `dir`. With `prev`, the node of `dir` in an earlier
+/// snapshot, files whose size and mtime are unchanged are not read again
+/// (like git's index), and every subtree without changes comes back as a
+/// StoredNode.
+Node scan(const std::filesystem::path &dir, const std::optional<xitdb::ReadCursor> &prev = std::nullopt);
+
+/// Stores `node` at `cursor`, within the database that it was scanned
+/// against. A StoredNode is written as a pointer to the subtree it refers
+/// to, and a DirNode with a base as a clone of the base, with its changes
+/// applied. Neither copies anything, so a snapshot costs about as much
+/// space as what changed.
+void write(xitdb::WriteCursor cursor, const Node &node);
+
+// reading stored trees
+
+bool isDir(const xitdb::ReadCursor &node);
+bool isFile(const xitdb::ReadCursor &node);
+
+FileNode readFile(const xitdb::ReadCursor &node);
+
+/// The entries of a directory, in name order.
+std::vector<std::pair<std::string, xitdb::ReadCursor>> readDir(const xitdb::ReadCursor &node);
+
+/// The node at slash-separated `path` ("" is `tree` itself), if there is
+/// one. Reads only the nodes along the path.
+std::optional<xitdb::ReadCursor> nodeAt(const xitdb::ReadCursor &tree, std::string_view path);
+
+enum class ChangeKind { Added, Removed, Modified };
+
+struct Change {
+    ChangeKind kind;
+    std::string path;
+
+    friend bool operator==(const Change &a, const Change &b) { return a.kind == b.kind && a.path == b.path; }
+};
+
+struct Diff {
+    /// Sorted by path. An added or removed directory is reported once,
+    /// with a trailing slash, rather than once per file inside it.
+    std::vector<Change> changes;
+    /// Directories whose entries were compared.
+    uint64_t compared = 0;
+    /// Subtrees skipped because both trees store them in the same place.
+    uint64_t skipped = 0;
+};
+
+/// Compares two trees from the same database. Before descending into a
+/// pair of nodes it compares their slots. Equal slots mean that the trees
+/// share that subtree, which therefore can't contain a difference, and is
+/// skipped without being read. This makes the cost of a diff follow the
+/// size of the change, rather than the size of the trees.
+Diff diff(const xitdb::ReadCursor &before, const xitdb::ReadCursor &after);
+
+} // namespace snap
+
+#endif // SNAP_TREE_HPP

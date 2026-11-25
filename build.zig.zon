@@ -1,0 +1,20 @@
+.{
+    .name = .xitdbcpp,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .xitdb = .{ .path = "../xitdb" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "include",
+        "main.cpp",
+        "test.cpp",
+        "examples",
+        "CMakeLists.txt",
+        "README.md",
+    },
+    .fingerprint = 0x5c3c801ba5999ecd,
+}

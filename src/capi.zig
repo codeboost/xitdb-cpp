@@ -1,0 +1,833 @@
+//! C ABI for xitdb. this is the only zig code in the bindings: it exposes
+//! the low level cursor/path api through plain C structs and functions.
+//! the high level data structures (HashMap, ArrayList, ...) are rebuilt on
+//! top of it in include/xitdb.hpp, the same way lib.zig builds them on top
+//! of `readPath` and `writePath`.
+//!
+//! keep the declarations here in sync with include/xitdb.h.
+
+const std = @import("std");
+const xitdb = @import("xitdb");
+
+// the hash size must be known at compile time, so the bindings fix it at
+// 160 bits (enough for SHA-1, which `xitdb_sha1` provides).
+pub const HashInt = u160;
+pub const HASH_SIZE = @divExact(@bitSizeOf(HashInt), 8);
+
+const MAX_PATH_PARTS = 16;
+const STREAM_BUFFER_SIZE = 4096;
+
+const allocator = std.heap.c_allocator;
+
+fn DB(comptime kind: xitdb.DatabaseKind) type {
+    return xitdb.Database(kind, HashInt);
+}
+
+// C structs
+
+pub const Slot = extern struct {
+    value: u64,
+    tag: u8,
+    full: u8,
+};
+
+pub const Cursor = extern struct {
+    db: ?*Handle,
+    slot: Slot,
+    position: u64,
+    has_position: u8,
+    writable: u8,
+};
+
+pub const Hash = extern struct {
+    bytes: [HASH_SIZE]u8,
+};
+
+const DataKind = enum(c_int) {
+    none,
+    slot,
+    uint,
+    int,
+    float,
+    bytes,
+};
+
+pub const Data = extern struct {
+    kind: c_int,
+    slot: Slot,
+    uint_value: u64,
+    int_value: i64,
+    float_value: f64,
+    bytes: ?[*]const u8,
+    bytes_len: usize,
+    format_tag: [2]u8,
+    has_format_tag: u8,
+};
+
+const PartKind = enum(c_int) {
+    array_list_init,
+    array_list_get,
+    array_list_append,
+    array_list_slice,
+    linked_array_list_init,
+    linked_array_list_get,
+    linked_array_list_append,
+    linked_array_list_slice,
+    linked_array_list_concat,
+    linked_array_list_insert,
+    linked_array_list_remove,
+    hash_map_init,
+    hash_map_get,
+    hash_map_remove,
+    sorted_map_init,
+    sorted_map_get,
+    sorted_map_get_index,
+    sorted_map_remove,
+    write,
+    ctx,
+};
+
+const Target = enum(c_int) {
+    value,
+    key,
+    kv_pair,
+};
+
+pub const Callback = *const fn (cursor: *Cursor, userdata: ?*anyopaque) callconv(.c) c_int;
+
+pub const PathPart = extern struct {
+    kind: c_int,
+    target: c_int,
+    index: i64,
+    offset: u64,
+    size: u64,
+    counted: u8,
+    set: u8,
+    hash: Hash,
+    key: ?[*]const u8,
+    key_len: usize,
+    list: Slot,
+    data: Data,
+    callback: ?Callback,
+    userdata: ?*anyopaque,
+};
+
+const LockKind = enum(u8) {
+    none,
+    shared,
+    exclusive,
+};
+
+pub const FileOptions = extern struct {
+    read_only: u8,
+    truncate: u8,
+    buffered: u8,
+    fsync: u8,
+    lock: u8,
+    lock_nonblocking: u8,
+    hash_id: [4]u8,
+    buffer_max_size: u64,
+};
+
+const default_file_options: FileOptions = .{
+    .read_only = 0,
+    .truncate = 0,
+    .buffered = 1,
+    .fsync = 1,
+    .lock = @intFromEnum(LockKind.exclusive),
+    .lock_nonblocking = 0,
+    .hash_id = "sha1".*,
+    .buffer_max_size = 0,
+};
+
+pub const HeaderInfo = extern struct {
+    hash_id: [4]u8,
+    hash_size: u16,
+    version: u16,
+    tag: u8,
+};
+
+// handles
+
+pub const Handle = struct {
+    // each database gets its own Io so that separate instances can be
+    // used from separate threads. `init_single_threaded` spawns nothing
+    // and installs no signal handlers in the host process.
+    threaded: std.Io.Threaded,
+    file: ?std.Io.File,
+    buffer: std.Io.Writer.Allocating,
+    read_only: bool,
+    db: union(xitdb.DatabaseKind) {
+        memory: DB(.memory),
+        file: DB(.file),
+        buffered_file: DB(.buffered_file),
+    },
+
+    fn create() !*Handle {
+        const handle = try allocator.create(Handle);
+        handle.* = .{
+            .threaded = .init_single_threaded,
+            .file = null,
+            .buffer = .init(allocator),
+            .read_only = false,
+            .db = undefined,
+        };
+        return handle;
+    }
+
+    fn destroy(handle: *Handle) void {
+        if (handle.file) |file| file.close(handle.threaded.io());
+        handle.buffer.deinit();
+        handle.threaded.deinit();
+        allocator.destroy(handle);
+    }
+
+    fn openFile(handle: *Handle, path: [*:0]const u8, opts: FileOptions) !void {
+        const io = handle.threaded.io();
+        const lock: std.Io.File.Lock = switch (std.enums.fromInt(LockKind, opts.lock) orelse return error.InvalidLockKind) {
+            .none => .none,
+            .shared => .shared,
+            .exclusive => .exclusive,
+        };
+        handle.read_only = opts.read_only != 0;
+        handle.file = if (handle.read_only)
+            try std.Io.Dir.cwd().openFile(io, std.mem.span(path), .{
+                .mode = .read_only,
+                .lock = lock,
+                .lock_nonblocking = opts.lock_nonblocking != 0,
+            })
+        else
+            try std.Io.Dir.cwd().createFile(io, std.mem.span(path), .{
+                .read = true,
+                .truncate = opts.truncate != 0,
+                .lock = lock,
+                .lock_nonblocking = opts.lock_nonblocking != 0,
+            });
+    }
+
+    fn bufferedFileOpts(handle: *Handle, opts: FileOptions) xitdb.InitOptsBufferedFile {
+        var init_opts: xitdb.InitOptsBufferedFile = .{
+            .fsync = opts.fsync != 0,
+            .io = handle.threaded.io(),
+            .file = handle.file.?,
+            .buffer = &handle.buffer,
+            .hash_id = hashId(opts),
+        };
+        if (opts.buffer_max_size != 0) init_opts.max_size = opts.buffer_max_size;
+        return init_opts;
+    }
+};
+
+fn hashId(opts: FileOptions) ?xitdb.HashId {
+    if (std.mem.allEqual(u8, &opts.hash_id, 0)) return null;
+    return .fromBytes(&opts.hash_id);
+}
+
+fn ReaderState(comptime kind: xitdb.DatabaseKind) type {
+    return struct {
+        cursor: DB(kind).Cursor(.read_only),
+        reader: DB(kind).Cursor(.read_only).Reader,
+        buffer: [STREAM_BUFFER_SIZE]u8,
+    };
+}
+
+pub const Reader = union(xitdb.DatabaseKind) {
+    memory: ReaderState(.memory),
+    file: ReaderState(.file),
+    buffered_file: ReaderState(.buffered_file),
+};
+
+fn WriterState(comptime kind: xitdb.DatabaseKind) type {
+    return struct {
+        handle: *Handle,
+        cursor: DB(kind).Cursor(.read_write),
+        writer: DB(kind).Cursor(.read_write).Writer,
+        buffer: [STREAM_BUFFER_SIZE]u8,
+    };
+}
+
+pub const Writer = union(xitdb.DatabaseKind) {
+    memory: WriterState(.memory),
+    file: WriterState(.file),
+    buffered_file: WriterState(.buffered_file),
+};
+
+pub const Iter = struct {
+    handle: *Handle,
+    state: union(xitdb.DatabaseKind) {
+        memory: DB(.memory).Cursor(.read_only).Iter,
+        file: DB(.file).Cursor(.read_only).Iter,
+        buffered_file: DB(.buffered_file).Cursor(.read_only).Iter,
+    },
+};
+
+// errors
+
+threadlocal var last_error_name: [*:0]const u8 = "";
+
+fn check(result: anyerror!void) c_int {
+    result catch |err| {
+        last_error_name = @errorName(err).ptr;
+        return @intFromError(err);
+    };
+    return 0;
+}
+
+// conversions
+
+fn toSlot(slot: Slot) !xitdb.Slot {
+    return .{
+        .value = slot.value,
+        .tag = std.enums.fromInt(xitdb.Tag, slot.tag) orelse return error.InvalidEnumTag,
+        .full = slot.full != 0,
+    };
+}
+
+fn fromSlot(slot: xitdb.Slot) Slot {
+    return .{
+        .value = slot.value,
+        .tag = @intFromEnum(slot.tag),
+        .full = @intFromBool(slot.full),
+    };
+}
+
+fn toSlotPointer(cursor: Cursor) !xitdb.SlotPointer {
+    return .{
+        .position = if (cursor.has_position != 0) cursor.position else null,
+        .slot = try toSlot(cursor.slot),
+    };
+}
+
+fn fromSlotPointer(handle: *Handle, slot_ptr: xitdb.SlotPointer, writable: bool) Cursor {
+    return .{
+        .db = handle,
+        .slot = fromSlot(slot_ptr.slot),
+        .position = slot_ptr.position orelse 0,
+        .has_position = @intFromBool(slot_ptr.position != null),
+        .writable = @intFromBool(writable),
+    };
+}
+
+fn toHashInt(hash: Hash) HashInt {
+    return std.mem.readInt(HashInt, &hash.bytes, .big);
+}
+
+fn fromHashInt(hash: HashInt) Hash {
+    var out: Hash = undefined;
+    std.mem.writeInt(HashInt, &out.bytes, hash, .big);
+    return out;
+}
+
+fn toBytes(ptr: ?[*]const u8, len: usize) ![]const u8 {
+    if (len == 0) return &.{};
+    return (ptr orelse return error.NullPointer)[0..len];
+}
+
+fn toData(comptime kind: xitdb.DatabaseKind, data: Data) !DB(kind).WriteableData {
+    return switch (std.enums.fromInt(DataKind, data.kind) orelse return error.InvalidDataKind) {
+        .none => .{ .slot = null },
+        .slot => .{ .slot = try toSlot(data.slot) },
+        .uint => .{ .uint = data.uint_value },
+        .int => .{ .int = data.int_value },
+        .float => .{ .float = data.float_value },
+        .bytes => if (data.has_format_tag != 0)
+            .{ .bytes_object = .{ .value = try toBytes(data.bytes, data.bytes_len), .format_tag = data.format_tag } }
+        else
+            .{ .bytes = try toBytes(data.bytes, data.bytes_len) },
+    };
+}
+
+/// runs the C callback given in a `ctx` path part. this is how a
+/// transaction's body is executed (see `ArrayList.appendContext`).
+fn CallbackCtx(comptime kind: xitdb.DatabaseKind) type {
+    return struct {
+        handle: *Handle,
+        callback: Callback,
+        userdata: ?*anyopaque,
+
+        pub fn run(self: @This(), cursor: *DB(kind).Cursor(.read_write)) !void {
+            var c_cursor = fromSlotPointer(self.handle, cursor.slot_ptr, true);
+            if (self.callback(&c_cursor, self.userdata) != 0) return error.CallbackFailed;
+            // the callback may have written to the cursor itself
+            cursor.slot_ptr = try toSlotPointer(c_cursor);
+        }
+    };
+}
+
+fn Path(comptime kind: xitdb.DatabaseKind) type {
+    return DB(kind).PathPart(CallbackCtx(kind));
+}
+
+fn toPathPart(comptime kind: xitdb.DatabaseKind, handle: *Handle, part: PathPart) !Path(kind) {
+    const target = std.enums.fromInt(Target, part.target) orelse return error.InvalidTarget;
+    return switch (std.enums.fromInt(PartKind, part.kind) orelse return error.InvalidPathPart) {
+        .array_list_init => .array_list_init,
+        .array_list_get => .{ .array_list_get = part.index },
+        .array_list_append => .array_list_append,
+        .array_list_slice => .{ .array_list_slice = .{ .size = part.size } },
+        .linked_array_list_init => .linked_array_list_init,
+        .linked_array_list_get => .{ .linked_array_list_get = part.index },
+        .linked_array_list_append => .linked_array_list_append,
+        .linked_array_list_slice => .{ .linked_array_list_slice = .{ .offset = part.offset, .size = part.size } },
+        .linked_array_list_concat => .{ .linked_array_list_concat = .{ .list = try toSlot(part.list) } },
+        .linked_array_list_insert => .{ .linked_array_list_insert = part.index },
+        .linked_array_list_remove => .{ .linked_array_list_remove = part.index },
+        .hash_map_init => .{ .hash_map_init = .{ .counted = part.counted != 0, .set = part.set != 0 } },
+        .hash_map_get => .{ .hash_map_get = switch (target) {
+            .value => .{ .value = toHashInt(part.hash) },
+            .key => .{ .key = toHashInt(part.hash) },
+            .kv_pair => .{ .kv_pair = toHashInt(part.hash) },
+        } },
+        .hash_map_remove => .{ .hash_map_remove = toHashInt(part.hash) },
+        .sorted_map_init => .{ .sorted_map_init = .{ .set = part.set != 0 } },
+        .sorted_map_get => .{ .sorted_map_get = switch (target) {
+            .value => .{ .value = try toBytes(part.key, part.key_len) },
+            .key => .{ .key = try toBytes(part.key, part.key_len) },
+            .kv_pair => .{ .kv_pair = try toBytes(part.key, part.key_len) },
+        } },
+        .sorted_map_get_index => .{ .sorted_map_get_index = part.index },
+        .sorted_map_remove => .{ .sorted_map_remove = try toBytes(part.key, part.key_len) },
+        .write => .{ .write = try toData(kind, part.data) },
+        .ctx => .{ .ctx = .{
+            .handle = handle,
+            .callback = part.callback orelse return error.NullPointer,
+            .userdata = part.userdata,
+        } },
+    };
+}
+
+fn toPath(comptime kind: xitdb.DatabaseKind, handle: *Handle, parts: ?[*]const PathPart, len: usize, buffer: *[MAX_PATH_PARTS]Path(kind)) ![]const Path(kind) {
+    if (len > MAX_PATH_PARTS) return error.PathTooLong;
+    if (len == 0) return buffer[0..0];
+    const c_parts = (parts orelse return error.NullPointer)[0..len];
+    for (c_parts, buffer[0..len]) |c_part, *part| {
+        part.* = try toPathPart(kind, handle, c_part);
+    }
+    return buffer[0..len];
+}
+
+fn readCursor(comptime kind: xitdb.DatabaseKind, db: *DB(kind), cursor: Cursor) !DB(kind).Cursor(.read_only) {
+    return .{ .slot_ptr = try toSlotPointer(cursor), .db = db };
+}
+
+fn writeCursor(comptime kind: xitdb.DatabaseKind, db: *DB(kind), cursor: Cursor) !DB(kind).Cursor(.read_write) {
+    if (cursor.writable == 0) return error.WriteNotAllowed;
+    return .{ .slot_ptr = try toSlotPointer(cursor), .db = db };
+}
+
+// database
+
+fn openFile(path: [*:0]const u8, opts_maybe: ?*const FileOptions) !*Handle {
+    const opts = if (opts_maybe) |opts| opts.* else default_file_options;
+
+    const handle = try Handle.create();
+    errdefer handle.destroy();
+    try handle.openFile(path, opts);
+
+    if (opts.buffered != 0) {
+        handle.db = .{ .buffered_file = try DB(.buffered_file).init(handle.bufferedFileOpts(opts)) };
+    } else {
+        handle.db = .{ .file = try DB(.file).init(.{
+            .fsync = opts.fsync != 0,
+            .io = handle.threaded.io(),
+            .file = handle.file.?,
+            .hash_id = hashId(opts),
+        }) };
+    }
+    return handle;
+}
+
+fn openMemory(bytes: ?[*]const u8, len: usize, hash_id: ?*const [4]u8) !*Handle {
+    const handle = try Handle.create();
+    errdefer handle.destroy();
+    try handle.buffer.writer.writeAll(try toBytes(bytes, len));
+    handle.db = .{ .memory = try DB(.memory).init(.{
+        .buffer = &handle.buffer,
+        .hash_id = if (hash_id) |id| .fromBytes(id) else .fromBytes("sha1"),
+    }) };
+    return handle;
+}
+
+fn compact(source: *Handle, path: [*:0]const u8, opts_maybe: ?*const FileOptions) !*Handle {
+    var opts = if (opts_maybe) |opts| opts.* else default_file_options;
+    // the target is always rebuilt from scratch
+    opts.read_only = 0;
+    opts.truncate = 1;
+
+    const target = try Handle.create();
+    errdefer target.destroy();
+    try target.openFile(path, opts);
+
+    var offset_map = std.AutoHashMap(u64, u64).init(allocator);
+    defer offset_map.deinit();
+
+    var target_opts = target.bufferedFileOpts(opts);
+    // keep the source's hash id unless one was explicitly requested
+    if (opts_maybe == null) target_opts.hash_id = null;
+
+    switch (source.db) {
+        inline else => |*db| {
+            target.db = .{ .buffered_file = try db.compact(.buffered_file, target_opts, &offset_map) };
+        },
+    }
+    return target;
+}
+
+export fn xitdb_file_options_default() FileOptions {
+    return default_file_options;
+}
+
+export fn xitdb_open_file(path: [*:0]const u8, opts: ?*const FileOptions, out: *?*Handle) c_int {
+    out.* = openFile(path, opts) catch |err| return check(err);
+    return 0;
+}
+
+export fn xitdb_open_memory(bytes: ?[*]const u8, len: usize, hash_id: ?*const [4]u8, out: *?*Handle) c_int {
+    out.* = openMemory(bytes, len, hash_id) catch |err| return check(err);
+    return 0;
+}
+
+export fn xitdb_close(handle: ?*Handle) void {
+    if (handle) |h| h.destroy();
+}
+
+export fn xitdb_compact(handle: *Handle, path: [*:0]const u8, opts: ?*const FileOptions, out: *?*Handle) c_int {
+    out.* = compact(handle, path, opts) catch |err| return check(err);
+    return 0;
+}
+
+export fn xitdb_root_cursor(handle: *Handle, out: *Cursor) void {
+    switch (handle.db) {
+        inline else => |*db| out.* = fromSlotPointer(handle, db.rootCursor().slot_ptr, !handle.read_only),
+    }
+}
+
+export fn xitdb_freeze(handle: *Handle) c_int {
+    switch (handle.db) {
+        inline else => |*db| return check(db.freeze()),
+    }
+}
+
+export fn xitdb_header(handle: *Handle, out: *HeaderInfo) void {
+    switch (handle.db) {
+        inline else => |*db| out.* = .{
+            .hash_id = db.header.hash_id.toBytes(),
+            .hash_size = db.header.hash_size,
+            .version = db.header.version,
+            .tag = @intFromEnum(db.header.tag),
+        },
+    }
+}
+
+/// the contents of an in-memory database. the pointer is invalidated by
+/// the next write.
+export fn xitdb_memory_bytes(handle: *Handle, out_ptr: *?[*]const u8, out_len: *usize) c_int {
+    switch (handle.db) {
+        .memory => {
+            const written = handle.buffer.written();
+            out_ptr.* = written.ptr;
+            out_len.* = written.len;
+            return 0;
+        },
+        else => return check(error.NotAMemoryDatabase),
+    }
+}
+
+// cursor
+
+fn readPath(cursor: Cursor, parts: ?[*]const PathPart, len: usize, out: *Cursor, found: *u8) !void {
+    const handle = cursor.db orelse return error.NullPointer;
+    switch (handle.db) {
+        inline else => |*db, kind| {
+            var buffer: [MAX_PATH_PARTS]Path(kind) = undefined;
+            const path = try toPath(kind, handle, parts, len, &buffer);
+            const zig_cursor = try readCursor(kind, db, cursor);
+            if (try zig_cursor.readPath(CallbackCtx(kind), path)) |next| {
+                out.* = fromSlotPointer(handle, next.slot_ptr, false);
+                found.* = 1;
+            } else {
+                found.* = 0;
+            }
+        },
+    }
+}
+
+fn writePath(cursor: Cursor, parts: ?[*]const PathPart, len: usize, out: *Cursor) !void {
+    const handle = cursor.db orelse return error.NullPointer;
+    switch (handle.db) {
+        inline else => |*db, kind| {
+            var buffer: [MAX_PATH_PARTS]Path(kind) = undefined;
+            const path = try toPath(kind, handle, parts, len, &buffer);
+            const zig_cursor = try writeCursor(kind, db, cursor);
+            const next = try zig_cursor.writePath(CallbackCtx(kind), path);
+            out.* = fromSlotPointer(handle, next.slot_ptr, true);
+        },
+    }
+}
+
+fn count(cursor: Cursor, out: *u64) !void {
+    const handle = cursor.db orelse return error.NullPointer;
+    switch (handle.db) {
+        inline else => |*db, kind| out.* = try (try readCursor(kind, db, cursor)).count(),
+    }
+}
+
+fn readBytes(cursor: Cursor, buffer: ?[*]u8, capacity: usize, out_len: *usize, format_tag: *[2]u8, has_format_tag: *u8) !void {
+    const handle = cursor.db orelse return error.NullPointer;
+    const dest: []u8 = if (capacity == 0) &.{} else (buffer orelse return error.NullPointer)[0..capacity];
+    switch (handle.db) {
+        inline else => |*db, kind| {
+            const zig_cursor = try readCursor(kind, db, cursor);
+            // an unset value reads as an empty byte array
+            if (zig_cursor.slot_ptr.slot.tag == .none) {
+                out_len.* = 0;
+                has_format_tag.* = 0;
+                return;
+            }
+            const bytes = try zig_cursor.readBytesObject(dest);
+            out_len.* = bytes.value.len;
+            has_format_tag.* = @intFromBool(bytes.format_tag != null);
+            if (bytes.format_tag) |tag| format_tag.* = tag;
+        },
+    }
+}
+
+fn readKeyValuePair(cursor: Cursor, key: *Cursor, value: *Cursor, hash: *Hash) !void {
+    const handle = cursor.db orelse return error.NullPointer;
+    switch (handle.db) {
+        inline else => |*db, kind| {
+            const kv_pair = try (try readCursor(kind, db, cursor)).readKeyValuePair();
+            key.* = fromSlotPointer(handle, kv_pair.key_cursor.slot_ptr, false);
+            value.* = fromSlotPointer(handle, kv_pair.value_cursor.slot_ptr, false);
+            hash.* = fromHashInt(kv_pair.hash);
+        },
+    }
+}
+
+fn sortedRank(cursor: Cursor, key: []const u8, out: *u64) !void {
+    const handle = cursor.db orelse return error.NullPointer;
+    switch (handle.db) {
+        inline else => |*db, kind| {
+            const map = try DB(kind).SortedMap(.read_only).init(try readCursor(kind, db, cursor));
+            out.* = try map.rank(key);
+        },
+    }
+}
+
+export fn xitdb_cursor_read_path(cursor: *const Cursor, parts: ?[*]const PathPart, len: usize, out: *Cursor, found: *u8) c_int {
+    return check(readPath(cursor.*, parts, len, out, found));
+}
+
+export fn xitdb_cursor_write_path(cursor: *const Cursor, parts: ?[*]const PathPart, len: usize, out: *Cursor) c_int {
+    return check(writePath(cursor.*, parts, len, out));
+}
+
+export fn xitdb_cursor_count(cursor: *const Cursor, out: *u64) c_int {
+    return check(count(cursor.*, out));
+}
+
+export fn xitdb_cursor_read_bytes(cursor: *const Cursor, buffer: ?[*]u8, capacity: usize, out_len: *usize, format_tag: *[2]u8, has_format_tag: *u8) c_int {
+    return check(readBytes(cursor.*, buffer, capacity, out_len, format_tag, has_format_tag));
+}
+
+export fn xitdb_cursor_read_key_value_pair(cursor: *const Cursor, key: *Cursor, value: *Cursor, hash: *Hash) c_int {
+    return check(readKeyValuePair(cursor.*, key, value, hash));
+}
+
+/// the number of keys in a sorted map or sorted set that are less than `key`
+export fn xitdb_cursor_sorted_rank(cursor: *const Cursor, key: ?[*]const u8, key_len: usize, out: *u64) c_int {
+    const slice = toBytes(key, key_len) catch |err| return check(err);
+    return check(sortedRank(cursor.*, slice, out));
+}
+
+// reader
+
+fn readerOpen(cursor: Cursor) !*Reader {
+    const handle = cursor.db orelse return error.NullPointer;
+    const reader = try allocator.create(Reader);
+    errdefer allocator.destroy(reader);
+    switch (handle.db) {
+        inline else => |*db, kind| {
+            reader.* = @unionInit(Reader, @tagName(kind), .{
+                .cursor = try readCursor(kind, db, cursor),
+                .reader = undefined,
+                .buffer = undefined,
+            });
+            // the reader points at the cursor, so both must stay at this address
+            const state = &@field(reader, @tagName(kind));
+            state.reader = try state.cursor.reader(&state.buffer);
+        },
+    }
+    return reader;
+}
+
+export fn xitdb_reader_open(cursor: *const Cursor, out: *?*Reader) c_int {
+    out.* = readerOpen(cursor.*) catch |err| return check(err);
+    return 0;
+}
+
+/// reads up to `len` bytes. fewer are read only at the end of the byte array.
+export fn xitdb_reader_read(reader: *Reader, buffer: [*]u8, len: usize, out_len: *usize) c_int {
+    switch (reader.*) {
+        inline else => |*state| {
+            out_len.* = state.reader.interface.readSliceShort(buffer[0..len]) catch |err| return check(err);
+            return 0;
+        },
+    }
+}
+
+export fn xitdb_reader_seek(reader: *Reader, offset: u64) c_int {
+    switch (reader.*) {
+        inline else => |*state| return check(state.reader.seekTo(offset)),
+    }
+}
+
+export fn xitdb_reader_size(reader: *Reader) u64 {
+    switch (reader.*) {
+        inline else => |*state| return state.reader.size,
+    }
+}
+
+export fn xitdb_reader_close(reader: ?*Reader) void {
+    if (reader) |r| allocator.destroy(r);
+}
+
+// writer
+
+fn writerOpen(cursor: Cursor) !*Writer {
+    const handle = cursor.db orelse return error.NullPointer;
+    const writer = try allocator.create(Writer);
+    errdefer allocator.destroy(writer);
+    switch (handle.db) {
+        inline else => |*db, kind| {
+            writer.* = @unionInit(Writer, @tagName(kind), .{
+                .handle = handle,
+                .cursor = try writeCursor(kind, db, cursor),
+                .writer = undefined,
+                .buffer = undefined,
+            });
+            // the writer points at the cursor, so both must stay at this address
+            const state = &@field(writer, @tagName(kind));
+            state.writer = try state.cursor.writer(&state.buffer);
+        },
+    }
+    return writer;
+}
+
+export fn xitdb_writer_open(cursor: *const Cursor, out: *?*Writer) c_int {
+    out.* = writerOpen(cursor.*) catch |err| return check(err);
+    return 0;
+}
+
+export fn xitdb_writer_write(writer: *Writer, bytes: ?[*]const u8, len: usize) c_int {
+    switch (writer.*) {
+        inline else => |*state| {
+            const slice = toBytes(bytes, len) catch |err| return check(err);
+            return check(state.writer.interface.writeAll(slice));
+        },
+    }
+}
+
+export fn xitdb_writer_seek(writer: *Writer, offset: u64) c_int {
+    switch (writer.*) {
+        inline else => |*state| return check(state.writer.seekTo(offset)),
+    }
+}
+
+/// nothing is stored until this is called. `format_tag` may be null.
+/// `out` receives the cursor, which now points at the new byte array.
+export fn xitdb_writer_finish(writer: *Writer, format_tag: ?*const [2]u8, out: *Cursor) c_int {
+    switch (writer.*) {
+        inline else => |*state| {
+            state.writer.format_tag = if (format_tag) |tag| tag.* else null;
+            state.writer.finish() catch |err| return check(err);
+            out.* = fromSlotPointer(state.handle, state.cursor.slot_ptr, true);
+            return 0;
+        },
+    }
+}
+
+export fn xitdb_writer_close(writer: ?*Writer) void {
+    if (writer) |w| allocator.destroy(w);
+}
+
+// iterator
+
+const IterStart = union(enum) {
+    beginning,
+    index: i64,
+    key: []const u8,
+};
+
+fn iterOpen(cursor: Cursor, start: IterStart) !*Iter {
+    const handle = cursor.db orelse return error.NullPointer;
+    const iter = try allocator.create(Iter);
+    errdefer allocator.destroy(iter);
+    switch (handle.db) {
+        inline else => |*db, kind| {
+            const ZigIter = DB(kind).Cursor(.read_only).Iter;
+            const zig_cursor = try readCursor(kind, db, cursor);
+            const zig_iter = switch (start) {
+                .beginning => try ZigIter.init(zig_cursor),
+                .index => |index| switch (zig_cursor.slot_ptr.slot.tag) {
+                    .none, .array_list => try ZigIter.initArrayListFromIndex(zig_cursor, index),
+                    .linked_array_list => try ZigIter.initLinkedArrayListFromIndex(zig_cursor, index),
+                    .sorted_map, .sorted_set => try ZigIter.initSortedFromIndex(zig_cursor, index),
+                    else => return error.UnexpectedTag,
+                },
+                .key => |key| try ZigIter.initSortedFromKey(zig_cursor, key),
+            };
+            iter.* = .{
+                .handle = handle,
+                .state = @unionInit(@FieldType(Iter, "state"), @tagName(kind), zig_iter),
+            };
+        },
+    }
+    return iter;
+}
+
+export fn xitdb_iter_open(cursor: *const Cursor, out: *?*Iter) c_int {
+    out.* = iterOpen(cursor.*, .beginning) catch |err| return check(err);
+    return 0;
+}
+
+export fn xitdb_iter_open_from_index(cursor: *const Cursor, index: i64, out: *?*Iter) c_int {
+    out.* = iterOpen(cursor.*, .{ .index = index }) catch |err| return check(err);
+    return 0;
+}
+
+export fn xitdb_iter_open_from_key(cursor: *const Cursor, key: ?[*]const u8, key_len: usize, out: *?*Iter) c_int {
+    const slice = toBytes(key, key_len) catch |err| return check(err);
+    out.* = iterOpen(cursor.*, .{ .key = slice }) catch |err| return check(err);
+    return 0;
+}
+
+export fn xitdb_iter_next(iter: *Iter, out: *Cursor, found: *u8) c_int {
+    switch (iter.state) {
+        inline else => |*state| {
+            if (state.next() catch |err| return check(err)) |next| {
+                out.* = fromSlotPointer(iter.handle, next.slot_ptr, false);
+                found.* = 1;
+            } else {
+                found.* = 0;
+            }
+            return 0;
+        },
+    }
+}
+
+export fn xitdb_iter_close(iter: ?*Iter) void {
+    if (iter) |i| allocator.destroy(i);
+}
+
+// misc
+
+export fn xitdb_sha1(bytes: ?[*]const u8, len: usize, out: *Hash) void {
+    const slice: []const u8 = if (bytes) |ptr| ptr[0..len] else &.{};
+    std.crypto.hash.Sha1.hash(slice, &out.bytes, .{});
+}
+
+/// the name of the error most recently returned on this thread
+export fn xitdb_last_error_name() [*:0]const u8 {
+    return last_error_name;
+}
