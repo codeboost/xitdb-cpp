@@ -59,11 +59,24 @@ struct DirNode::Entry {
     Node node;
 };
 
+/// A file or directory inside a scanned tree that couldn't be read, such
+/// as the .Spotlight-V100 directory that macOS keeps at the top of a volume.
+struct Skipped {
+    std::filesystem::path path;
+    /// Why, such as "Operation not permitted".
+    std::string reason;
+};
+
 /// Describes directory `dir`. With `prev`, the node of `dir` in an earlier
 /// snapshot, files whose size and mtime are unchanged are not read again
 /// (like git's index), and every subtree without changes comes back as a
 /// StoredNode.
-Node scan(const std::filesystem::path &dir, const std::optional<xitdb::ReadCursor> &prev = std::nullopt);
+///
+/// With `skipped`, files and directories inside `dir` that can't be read
+/// are left out of the tree and added to it. Without it, they throw a
+/// std::filesystem::filesystem_error, as does `dir` itself being unreadable.
+Node scan(const std::filesystem::path &dir, const std::optional<xitdb::ReadCursor> &prev = std::nullopt,
+          std::vector<Skipped> *skipped = nullptr);
 
 /// Stores `node` at `cursor`, within the database that it was scanned
 /// against. A StoredNode is written as a pointer to the subtree it refers

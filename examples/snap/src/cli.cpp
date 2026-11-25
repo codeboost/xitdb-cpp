@@ -113,8 +113,12 @@ std::optional<Snapshot> selectSnapshot(Store &store, const std::optional<std::st
     return std::move(all.back());
 }
 
-int takeCommand(Store &store, const std::vector<std::string> &params, std::optional<int64_t> now, std::ostream &out) {
-    const uint64_t id = store.take(params.empty() ? "." : params[0], now);
+int takeCommand(Store &store, const std::vector<std::string> &params, std::optional<int64_t> now, std::ostream &out,
+                std::ostream &err) {
+    // what can't be read, such as the directories that macOS protects at
+    // the top of a volume, is left out of the snapshot and listed after it
+    std::vector<Skipped> skipped;
+    const uint64_t id = store.take(params.empty() ? "." : params[0], now, &skipped);
     const Snapshot snapshot = *store.snapshot(id);
     out << "Snapshot " << id << " of " << snapshot.root << "\n";
 
@@ -123,6 +127,7 @@ int takeCommand(Store &store, const std::vector<std::string> &params, std::optio
         out << "Since snapshot " << previous->id << ": " << changeCounts(result.changes) << ". "
             << comparisonSummary(result) << "\n";
     }
+    for (const Skipped &entry : skipped) err << "Skipped " << entry.path.string() << ": " << entry.reason << "\n";
     return 0;
 }
 
@@ -208,7 +213,7 @@ int run(const std::vector<std::string> &args, std::ostream &out, std::ostream &e
         // only `take` writes. the other commands don't even lock the file,
         // so they work while a `take` is running elsewhere.
         Store store(db, command == "take" ? Store::Mode::ReadWrite : Store::Mode::ReadOnly);
-        if (command == "take") return takeCommand(store, params, now, out);
+        if (command == "take") return takeCommand(store, params, now, out, err);
         if (command == "list") return listCommand(store, out);
         if (command == "ls") return lsCommand(store, params, options.at, out, err);
         return diffCommand(store, params[0], params[1], out, err);

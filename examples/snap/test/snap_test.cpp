@@ -171,6 +171,42 @@ static void testScanDescribesFilesAndDirectories() {
     CHECK_EQ(hex(b.hash), "a6794c8314ad6aeb08ed149660ee3fefbcda5e6c");
 }
 
+/// Takes away all permissions from `path` until the end of the test, so
+/// that it can't be read. TempDir can only clean up after they're restored.
+struct Unreadable {
+    fs::path path;
+    fs::perms before;
+    explicit Unreadable(fs::path p) : path(std::move(p)), before(fs::status(path).permissions()) {
+        fs::permissions(path, fs::perms::none);
+    }
+    ~Unreadable() { fs::permissions(path, before); }
+    Unreadable(const Unreadable &) = delete;
+    Unreadable &operator=(const Unreadable &) = delete;
+};
+
+static std::string describe(const std::vector<Skipped> &skipped) {
+    std::string result;
+    for (const Skipped &entry : skipped) result += entry.path.string() + ": " + entry.reason + "\n";
+    return result;
+}
+
+static void testScanSkipsAndReportsWhatItCannotRead() {
+    TempDir dir;
+    writeFile(dir.path / "a.txt", "hello");
+    writeFile(dir.path / "locked/x.txt", "x");
+    writeFile(dir.path / "secret.txt", "s");
+    const Unreadable lockedDir(dir.path / "locked");
+    const Unreadable secretFile(dir.path / "secret.txt");
+
+    std::vector<Skipped> skipped;
+    Trees trees;
+    const xitdb::ReadCursor tree = trees.store(scan(dir.path, std::nullopt, &skipped));
+
+    CHECK_EQ(names(tree), "a.txt ");
+    CHECK_EQ(describe(skipped), (dir.path / "locked").string() + ": Permission denied\n" +
+                                    (dir.path / "secret.txt").string() + ": Permission denied\n");
+}
+
 static void testScanOfAnUnchangedDirectoryIsThePreviousTreeItself() {
     TempDir dir;
     writeFile(dir.path / "same/a.txt", "hello", 1700000000000);
@@ -582,11 +618,25 @@ static void testTakeSummarizesChangesSinceThePreviousSnapshotOfTheSameDirectory(
     CHECK_RUN(run({"--db", db, "ls", "--at", "0", "a.txt"}), 0, "         5  2023-11-14T22:13:20.000Z  a.txt\n");
 }
 
+static void testTakeReportsWhatItSkipped() {
+    TempDir work;
+    const std::string treeDir = (work.path / "tree").string();
+    const std::string db = (work.path / "snap.xdb").string();
+    writeFile(work.path / "tree/a.txt", "hello");
+    writeFile(work.path / "tree/locked/x.txt", "x");
+    const Unreadable locked(work.path / "tree/locked");
+
+    CHECK_RUN(run({"--db", db, "take", treeDir}, t0), 0,
+              "Snapshot 0 of " + treeDir + "\nSkipped " + treeDir + "/locked: Permission denied\n");
+    CHECK_RUN(run({"--db", db, "ls"}), 0, run({"--db", db, "ls", "a.txt"}).output);
+}
+
 int main() {
     try {
         testSha1MatchesXitdbInChunksOfAnySize();
 
         testScanDescribesFilesAndDirectories();
+        testScanSkipsAndReportsWhatItCannotRead();
         testScanOfAnUnchangedDirectoryIsThePreviousTreeItself();
         testScanKeepsThePreviousNodeForDirectoriesWithoutChanges();
         testScanTrustsSizeAndMtimeOfAPreviouslySeenFile();
@@ -608,6 +658,7 @@ int main() {
         testTakeOfAMissingDirectoryIsAnError();
         testADatabaseWrittenByAnotherProgramIsRefusedAndLeftAlone();
         testTakeSummarizesChangesSinceThePreviousSnapshotOfTheSameDirectory();
+        testTakeReportsWhatItSkipped();
     } catch (const std::exception &error) {
         std::cerr << "unexpected exception: " << error.what() << "\n";
         return 1;

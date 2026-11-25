@@ -3,6 +3,7 @@
 #include "fields.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <fstream>
 #include <stdexcept>
@@ -20,22 +21,41 @@ int64_t toMillis(fs::file_time_type time) {
     return floor<milliseconds>(file_clock::to_sys(time)).time_since_epoch().count();
 }
 
-Digest hashFile(const fs::path &path) {
+// reading a file or listing a directory can fail, for example when the
+// user isn't allowed to. these functions report that through `ec` rather
+// than by throwing, so that the scan can leave the path out and go on.
+
+std::error_code lastError() {
+    const int error = errno;
+    return {error != 0 ? error : EIO, std::generic_category()};
+}
+
+std::optional<Digest> hashFile(const fs::path &path, std::error_code &ec) {
+    errno = 0;
     std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("Cannot read " + path.string());
+    if (!in) {
+        ec = lastError();
+        return std::nullopt;
+    }
 
     Sha1 sha1;
     std::vector<char> buffer(1 << 16);
     while (in.read(buffer.data(), static_cast<std::streamsize>(buffer.size())) || in.gcount() > 0) {
         sha1.update(buffer.data(), static_cast<size_t>(in.gcount()));
     }
-    if (in.bad()) throw std::runtime_error("Cannot read " + path.string());
+    if (in.bad()) {
+        ec = lastError();
+        return std::nullopt;
+    }
     return sha1.finish();
 }
 
-Node scanFile(const fs::directory_entry &file, const OptionalCursor &prev) {
-    const uint64_t size = file.file_size();
-    const int64_t mtime = toMillis(file.last_write_time());
+std::optional<Node> scanFile(const fs::directory_entry &file, const OptionalCursor &prev, std::error_code &ec) {
+    const uint64_t size = file.file_size(ec);
+    if (ec) return std::nullopt;
+    const fs::file_time_type time = file.last_write_time(ec);
+    if (ec) return std::nullopt;
+    const int64_t mtime = toMillis(time);
 
     if (prev && isFile(*prev)) {
         const xitdb::ReadHashMap old(*prev);
@@ -43,33 +63,65 @@ Node scanFile(const fs::directory_entry &file, const OptionalCursor &prev) {
             return StoredNode{prev->slot()};
         }
     }
-    return FileNode{size, mtime, hashFile(file.path())};
+    const std::optional<Digest> hash = hashFile(file.path(), ec);
+    if (!hash) return std::nullopt;
+    return FileNode{size, mtime, *hash};
 }
 
-Node scanDir(const fs::path &dir, const OptionalCursor &prev) {
-    std::optional<xitdb::ReadSortedMap> prevEntries;
-    if (prev && isDir(*prev)) prevEntries.emplace(*prev);
+struct Child {
+    std::string name;
+    fs::directory_entry entry;
+    bool isDir;
+};
 
-    // symbolic links and special files (sockets, devices...) are skipped
-    std::vector<std::pair<std::string, fs::directory_entry>> children;
-    for (const fs::directory_entry &child : fs::directory_iterator(dir)) {
-        if (child.is_symlink()) continue;
-        if (child.is_directory() || child.is_regular_file()) children.emplace_back(child.path().filename().string(), child);
+/// The directories and regular files in `dir`, sorted by name. Symbolic
+/// links and special files (sockets, devices...) are skipped.
+std::vector<Child> listDir(const fs::path &dir, std::error_code &ec) {
+    std::vector<Child> children;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::directory_entry &child = *it;
+        std::error_code typeError;
+        const fs::file_status status = child.symlink_status(typeError);
+        if (typeError) continue;
+        if (fs::is_directory(status) || fs::is_regular_file(status)) {
+            children.push_back({child.path().filename().string(), child, fs::is_directory(status)});
+        }
     }
+    if (ec) return {};
     // the file system lists them in no particular order. sorting makes the
     // same tree always produce the same database.
-    std::sort(children.begin(), children.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    std::sort(children.begin(), children.end(), [](const Child &a, const Child &b) { return a.name < b.name; });
+    return children;
+}
+
+Node scanDir(const fs::path &dir, const std::vector<Child> &children, const OptionalCursor &prev,
+             std::vector<Skipped> *skipped) {
+    std::optional<xitdb::ReadSortedMap> prevEntries;
+    if (prev && isDir(*prev)) prevEntries.emplace(*prev);
 
     DirNode node;
     if (prevEntries) node.base = prevEntries->slot();
 
     std::vector<std::string> names;
-    for (const auto &[name, child] : children) {
-        const OptionalCursor prevChild = prevEntries ? prevEntries->getCursor(name) : std::nullopt;
-        Node scanned = child.is_directory() ? scanDir(child.path(), prevChild) : scanFile(child, prevChild);
+    for (const Child &child : children) {
+        const OptionalCursor prevChild = prevEntries ? prevEntries->getCursor(child.name) : std::nullopt;
+        std::error_code ec;
+        std::optional<Node> scanned;
+        if (child.isDir) {
+            const std::vector<Child> grandchildren = listDir(child.entry.path(), ec);
+            if (!ec) scanned = scanDir(child.entry.path(), grandchildren, prevChild, skipped);
+        } else {
+            scanned = scanFile(child.entry, prevChild, ec);
+        }
+        if (ec) {
+            if (!skipped) throw fs::filesystem_error("Cannot read", child.entry.path(), ec);
+            // left out of `names`, so a previous version is removed below
+            skipped->push_back({child.entry.path(), ec.message()});
+            continue;
+        }
         // an unchanged child is already in the base
-        if (!std::holds_alternative<StoredNode>(scanned)) node.puts.push_back({name, std::move(scanned)});
-        names.push_back(name);
+        if (!std::holds_alternative<StoredNode>(*scanned)) node.puts.push_back({child.name, std::move(*scanned)});
+        names.push_back(child.name);
     }
 
     if (prevEntries) {
@@ -85,7 +137,12 @@ Node scanDir(const fs::path &dir, const OptionalCursor &prev) {
 
 } // namespace
 
-Node scan(const fs::path &dir, const OptionalCursor &prev) { return scanDir(dir, prev); }
+Node scan(const fs::path &dir, const OptionalCursor &prev, std::vector<Skipped> *skipped) {
+    std::error_code ec;
+    const std::vector<Child> children = listDir(dir, ec);
+    if (ec) throw fs::filesystem_error("Cannot read", dir, ec);
+    return scanDir(dir, children, prev, skipped);
+}
 
 void write(xitdb::WriteCursor cursor, const Node &node) {
     if (const auto *stored = std::get_if<StoredNode>(&node)) {

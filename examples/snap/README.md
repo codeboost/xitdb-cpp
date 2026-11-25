@@ -23,6 +23,7 @@ With Zig, from the top of the repository:
 zig build snap -- take ~/projects/xitdbcpp/src
 ```
 
+
 `zig build` also installs it as `zig-out/bin/snap`. With CMake it is built along with
 everything else, as `examples/snap/snap` in the build directory, or by itself:
 
@@ -155,8 +156,10 @@ format it.
 - Symbolic links and special files (sockets, devices…) are skipped.
 - A file edited in place with the same size and mtime keeps its old hash, the same trade-off
   git's index makes.
-- A file or directory that can't be read fails the whole `take`. Nothing is recorded then,
-  as scanning comes before the transaction.
+- A file or directory that can't be read, such as the `.Spotlight-V100` directory that macOS
+  keeps at the top of a volume, is left out of the snapshot, and `take` lists it on stderr as
+  `Skipped PATH: REASON`. If an earlier snapshot had it, the new one records it as removed.
+  Only the directory given to `take` itself being unreadable fails the whole `take`.
 - If the database is inside the directory being snapshotted, it is recorded like any other
   file, and shows up as modified in every snapshot.
 - Snapshots are never deleted. To reclaim space, `xitdb::Database::compact` writes the
