@@ -124,9 +124,17 @@ public:
         if (listing) {
             listingStart_ = std::chrono::steady_clock::now();
         } else {
-            listingTime_ = std::chrono::steady_clock::now() - listingStart_;
+            scanStart_ = std::chrono::steady_clock::now();
+            listingTime_ = scanStart_ - listingStart_;
+            scanning_ = true;
         }
         listing_ = listing;
+    }
+    /// How long the scan has been going on since the listing, or 0 before.
+    double scanSeconds() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (!scanning_) return 0;
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - scanStart_).count();
     }
     double listingSeconds() const {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -144,7 +152,8 @@ private:
     std::atomic<bool> listing_{false};
     mutable std::mutex mutex_;
     std::string dir_;
-    std::chrono::steady_clock::time_point listingStart_;
+    std::chrono::steady_clock::time_point listingStart_, scanStart_;
+    bool scanning_ = false;
     std::chrono::steady_clock::duration listingTime_{};
 };
 

@@ -27,15 +27,17 @@ extern const char *const usage;
 int run(const std::vector<std::string> &args, std::ostream &out, std::ostream &err,
         std::optional<int64_t> now = std::nullopt, std::ostream *progress = nullptr);
 
-/// Such as "Scanned 1234 files in 56 directories, hashed 12 (3.4 GB,
+/// Such as "Scanned 1234 files in 56 directories, hashed 12 (3.4 GB, avg
 /// 450.0 MB/s)  footage/day3", cut to fit in `width` columns without
 /// wrapping: first the start of the directory, then the end of the line.
 /// Each character outside ASCII counts as 2 columns, as CJK ones take.
-/// The speed is left out when it's 0.
+/// `bytesPerSecond` is the average speed of hashing so far, left out when
+/// it's 0.
 std::string progressLine(const ProgressCounts &counts, double bytesPerSecond, const std::string &dir, size_t width);
 
 /// What a finished scan did and how long it took, such as "Scanned 1234
-/// files in 56 directories, hashed 12 (3.4 GB) in 12.3 s (listing 7.90 s)".
+/// files in 56 directories, hashed 12 (3.4 GB, avg 770.0 MB/s) in 12.3 s
+/// (listing 7.90 s)". The average is over the time after the listing.
 std::string summaryLine(const ProgressCounts &counts, double seconds, double listingSeconds);
 
 /// Shows a ScanProgress on a terminal, as a single line that is drawn over
@@ -75,9 +77,6 @@ private:
     bool drawn_ = false;
     std::thread thread_;
 
-    // for the speed: the bytes hashed at the previous draw, and when
-    uint64_t lastBytes_ = 0;
-    Clock::time_point lastTime_;
 };
 
 } // namespace snap

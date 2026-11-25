@@ -274,10 +274,12 @@ std::string formatSeconds(double seconds) {
 } // namespace
 
 std::string summaryLine(const ProgressCounts &counts, double seconds, double listingSeconds) {
-    return "Scanned " + plural(counts.files, "file", "files") + " in " +
-           plural(counts.dirs, "directory", "directories") + ", hashed " + std::to_string(counts.hashed) + " (" +
-           formatBytes(static_cast<double>(counts.bytes)) + ") in " + formatSeconds(seconds) + " (listing " +
-           formatSeconds(listingSeconds) + ")";
+    std::string line = "Scanned " + plural(counts.files, "file", "files") + " in " +
+                       plural(counts.dirs, "directory", "directories") + ", hashed " + std::to_string(counts.hashed) +
+                       " (" + formatBytes(static_cast<double>(counts.bytes));
+    const double scanning = seconds - listingSeconds;
+    if (counts.bytes > 0 && scanning > 0) line += ", avg " + formatBytes(static_cast<double>(counts.bytes) / scanning) + "/s";
+    return line + ") in " + formatSeconds(seconds) + " (listing " + formatSeconds(listingSeconds) + ")";
 }
 
 std::string progressLine(const ProgressCounts &counts, double bytesPerSecond, const std::string &dir, size_t width) {
@@ -292,7 +294,7 @@ std::string progressLine(const ProgressCounts &counts, double bytesPerSecond, co
     std::string line = "Scanned " + plural(counts.files, "file", "files") + " in " +
                        plural(counts.dirs, "directory", "directories") + ", hashed " + std::to_string(counts.hashed) +
                        " (" + formatBytes(static_cast<double>(counts.bytes));
-    if (bytesPerSecond > 0) line += ", " + formatBytes(bytesPerSecond) + "/s";
+    if (bytesPerSecond > 0) line += ", avg " + formatBytes(bytesPerSecond) + "/s";
     line += ")";
 
     if (line.size() >= max) return line.substr(0, max);
@@ -379,15 +381,12 @@ void ProgressReporter::start(std::chrono::milliseconds delay, std::chrono::milli
 void ProgressReporter::draw() {
     const ProgressCounts counts = progress_.counts();
     const std::string dir = progress_.dir();
+    // the average since the scan started, which settles, rather than the
+    // speed since the last draw, which swings between files. over less
+    // than a second, even the average swings, so it waits.
+    const double seconds = progress_.scanSeconds();
+    const double speed = seconds >= 1 ? static_cast<double>(counts.bytes) / seconds : 0;
     const std::lock_guard<std::mutex> lock(mutex_);
-    const Clock::time_point now = Clock::now();
-    double speed = 0;
-    if (drawn_) {
-        const double seconds = std::chrono::duration<double>(now - lastTime_).count();
-        if (seconds > 0) speed = static_cast<double>(counts.bytes - lastBytes_) / seconds;
-    }
-    lastBytes_ = counts.bytes;
-    lastTime_ = now;
     // back to the start of the line, and erase it
     terminal_ << "\r\x1b[K" << progressLine(counts, speed, dir, width_()) << std::flush;
     drawn_ = true;

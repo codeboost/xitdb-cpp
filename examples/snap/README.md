@@ -155,14 +155,17 @@ A `take` that lasts more than half a second shows its progress on stderr, when s
 terminal: one line, redrawn four times a second, such as
 
 ```
-Scanned 1234 files in 56 directories, hashed 12 (3.4 GB, 450.0 MB/s)  footage/day3
+Scanned 1234 files in 56 directories, hashed 12 (3.4 GB, avg 450.0 MB/s)  footage/day3
 ```
+
+The size is what was read to hash files, which for sampled ones is only their samples, and
+`avg` the average speed of that since the listing ended. It shows after the first second.
 
 When the scan is done, the line is replaced by a summary with the time it took, of which
 the listing (see [External drives](#external-drives)):
 
 ```
-Scanned 191680 files in 32901 directories, hashed 1234 (5.6 GB) in 12.3 s (listing 7.90 s)
+Scanned 191680 files in 32901 directories, hashed 1234 (5.6 GB, avg 1.3 GB/s) in 12.3 s (listing 7.90 s)
 ```
 
 On 3 GiB of files already in the page cache, a Debug build takes 0.6 seconds with

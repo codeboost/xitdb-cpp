@@ -966,14 +966,15 @@ static void testTheProgressLineFitsTheTerminal() {
     CHECK_EQ(progressLine(listing, 0, "", 80), "Listing: 1234 files in 56 directories");
 
     const ProgressCounts counts{1234, 56, 12, 3'400'000'000};
-    const std::string start = "Scanned 1234 files in 56 directories, hashed 12 (3.4 GB, 450.0 MB/s)";
+    // the speed is an average since the scan started
+    const std::string start = "Scanned 1234 files in 56 directories, hashed 12 (3.4 GB, avg 450.0 MB/s)";
     CHECK_EQ(progressLine(counts, 450e6, "footage/day3/clips", 120), start + "  footage/day3/clips");
     // the directory loses its beginning first, then the line its end
-    CHECK_EQ(progressLine(counts, 450e6, "footage/day3/clips", 80), start + "  .../clips");
+    CHECK_EQ(progressLine(counts, 450e6, "footage/day3/clips", 84), start + "  .../clips");
     CHECK_EQ(progressLine(counts, 450e6, "footage/day3/clips", 60), start.substr(0, 59));
 
     CHECK_EQ(progressLine({1, 1, 1, 999}, 0, "", 80), "Scanned 1 file in 1 directory, hashed 1 (999 B)");
-    CHECK_EQ(progressLine({0, 0, 0, 1500}, 2e12, "", 80), "Scanned 0 files in 0 directories, hashed 0 (1.5 kB, 2.0 TB/s)");
+    CHECK_EQ(progressLine({0, 0, 0, 1500}, 2e12, "", 80), "Scanned 0 files in 0 directories, hashed 0 (1.5 kB, avg 2.0 TB/s)");
 
     // control characters in a name can't move the cursor, and a cut never
     // splits a character
@@ -1013,6 +1014,18 @@ static void testTheProgressReporterDrawsOverItsLineAndClearsItAtTheEnd() {
     }
     CHECK_EQ(resized.str(), "\r\x1b[KScanned 0 files in 1 directory, hashed 0 (0 B)  footage\r\x1b[KScanned 0 files in \r\x1b[K");
 
+    // an average over less than a second isn't shown, as it swings too much
+    ScanProgress started;
+    started.setListing(true);
+    started.setListing(false);
+    started.addBytes(1000);
+    std::ostringstream early;
+    {
+        ProgressReporter reporter(started, early, 80);
+        reporter.draw();
+    }
+    CHECK_EQ(early.str(), "\r\x1b[KScanned 0 files in 0 directories, hashed 0 (1.0 kB)\r\x1b[K");
+
     // at the end, the line can be replaced with a summary that stays
     std::ostringstream finished;
     {
@@ -1031,7 +1044,7 @@ static void testTheProgressReporterDrawsOverItsLineAndClearsItAtTheEnd() {
                        t0, &quick),
              0);
     const std::string summary = quick.str();
-    const std::string start = "Scanned 1 file in 1 directory, hashed 1 (5 B) in ";
+    const std::string start = "Scanned 1 file in 1 directory, hashed 1 (5 B";
     CHECK_EQ(summary.substr(0, start.size()), start);
     CHECK(summary.find(" s (listing ") != std::string::npos);
     CHECK_EQ(summary.substr(summary.size() - 4), " s)\n");
@@ -1040,11 +1053,15 @@ static void testTheProgressReporterDrawsOverItsLineAndClearsItAtTheEnd() {
 
 static void testTheSummarySaysHowLongItTook() {
     const ProgressCounts counts{191680, 32901, 1234, 5'600'000'000};
-    const std::string start = "Scanned 191680 files in 32901 directories, hashed 1234 (5.6 GB) in ";
-    CHECK_EQ(summaryLine(counts, 1.234, 0.4), start + "1.23 s (listing 0.40 s)");
-    CHECK_EQ(summaryLine(counts, 12.34, 7.9), start + "12.3 s (listing 7.90 s)");
-    CHECK_EQ(summaryLine(counts, 75.5, 61.0), start + "1 min 15.5 s (listing 1 min 1.0 s)");
-    CHECK_EQ(summaryLine(counts, 3725.0, 0.0), start + "62 min 5.0 s (listing 0.00 s)");
+    // the average speed is over the time after the listing
+    const std::string start = "Scanned 191680 files in 32901 directories, hashed 1234 (5.6 GB, avg ";
+    CHECK_EQ(summaryLine(counts, 1.234, 0.4), start + "6.7 GB/s) in 1.23 s (listing 0.40 s)");
+    CHECK_EQ(summaryLine(counts, 12.34, 7.9), start + "1.3 GB/s) in 12.3 s (listing 7.90 s)");
+    CHECK_EQ(summaryLine(counts, 75.5, 61.0), start + "386.2 MB/s) in 1 min 15.5 s (listing 1 min 1.0 s)");
+    CHECK_EQ(summaryLine(counts, 3725.0, 0.0), start + "1.5 MB/s) in 62 min 5.0 s (listing 0.00 s)");
+    // no speed without bytes, or without time
+    CHECK_EQ(summaryLine({1, 1, 0, 0}, 2.0, 1.0), "Scanned 1 file in 1 directory, hashed 0 (0 B) in 2.00 s (listing 1.00 s)");
+    CHECK_EQ(summaryLine({1, 1, 1, 5}, 1.0, 1.0), "Scanned 1 file in 1 directory, hashed 1 (5 B) in 1.00 s (listing 1.00 s)");
 }
 
 int main() {
