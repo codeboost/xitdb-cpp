@@ -166,14 +166,19 @@ int takeCommand(Store &store, const std::vector<std::string> &params, ScanOption
 
     ScanProgress progress;
     options.progress = &progress;
+    const auto started = std::chrono::steady_clock::now();
     std::optional<ProgressReporter> reporter;
     if (terminal) {
         reporter.emplace(progress, *terminal, std::function<size_t()>(terminalWidth));
         reporter->start(std::chrono::milliseconds(500), std::chrono::milliseconds(250));
     }
     const uint64_t id = store.take(params.empty() ? "." : params[0], now, options);
-    // clears the line before anything else is printed
-    reporter.reset();
+    // the progress line becomes the summary, before anything else is printed
+    if (reporter) {
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        reporter->finish(summaryLine(progress.counts(), seconds, progress.listingSeconds()));
+        reporter.reset();
+    }
 
     const Snapshot snapshot = *store.snapshot(id);
     out << "Snapshot " << id << " of " << snapshot.root << "\n";
@@ -249,6 +254,32 @@ int diffCommand(Store &store, const std::string &from, const std::string &to, st
 
 } // namespace
 
+namespace {
+
+/// Like 1.23 s, 12.3 s or 1 min 15.5 s.
+std::string formatSeconds(double seconds) {
+    char buffer[64];
+    if (seconds < 10) {
+        std::snprintf(buffer, sizeof buffer, "%.2f s", seconds);
+    } else if (seconds < 60) {
+        std::snprintf(buffer, sizeof buffer, "%.1f s", seconds);
+    } else {
+        const auto minutes = static_cast<uint64_t>(seconds / 60);
+        std::snprintf(buffer, sizeof buffer, "%llu min %.1f s", static_cast<unsigned long long>(minutes),
+                      seconds - static_cast<double>(minutes) * 60);
+    }
+    return buffer;
+}
+
+} // namespace
+
+std::string summaryLine(const ProgressCounts &counts, double seconds, double listingSeconds) {
+    return "Scanned " + plural(counts.files, "file", "files") + " in " +
+           plural(counts.dirs, "directory", "directories") + ", hashed " + std::to_string(counts.hashed) + " (" +
+           formatBytes(static_cast<double>(counts.bytes)) + ") in " + formatSeconds(seconds) + " (listing " +
+           formatSeconds(listingSeconds) + ")";
+}
+
 std::string progressLine(const ProgressCounts &counts, double bytesPerSecond, const std::string &dir, size_t width) {
     // the last column is left free, as writing there wraps on some terminals
     const size_t max = width > 0 ? width - 1 : 0;
@@ -311,13 +342,25 @@ ProgressReporter::ProgressReporter(const ScanProgress &progress, std::ostream &t
     : progress_(progress), terminal_(terminal), width_(std::move(width)) {}
 
 ProgressReporter::~ProgressReporter() {
+    stop();
+    if (drawn_) terminal_ << "\r\x1b[K" << std::flush;
+}
+
+void ProgressReporter::stop() {
     {
         const std::lock_guard<std::mutex> lock(mutex_);
         stopped_ = true;
     }
     stopping_.notify_all();
     if (thread_.joinable()) thread_.join();
-    if (drawn_) terminal_ << "\r\x1b[K" << std::flush;
+}
+
+void ProgressReporter::finish(const std::string &summary) {
+    stop();
+    if (drawn_) terminal_ << "\r\x1b[K";
+    terminal_ << summary << "\n" << std::flush;
+    // nothing left for the destructor to clear
+    drawn_ = false;
 }
 
 void ProgressReporter::start(std::chrono::milliseconds delay, std::chrono::milliseconds interval) {

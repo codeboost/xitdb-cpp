@@ -152,10 +152,17 @@ Files are hashed 4 at a time (`--jobs N`), which keeps an SSD busy. On a spinnin
 reads of large files compete for the head, so `--jobs 1` can be faster there.
 
 A `take` that lasts more than half a second shows its progress on stderr, when stderr is a
-terminal: one line, redrawn four times a second and cleared at the end, such as
+terminal: one line, redrawn four times a second, such as
 
 ```
 Scanned 1234 files in 56 directories, hashed 12 (3.4 GB, 450.0 MB/s)  footage/day3
+```
+
+When the scan is done, the line is replaced by a summary with the time it took, of which
+the listing (see [External drives](#external-drives)):
+
+```
+Scanned 191680 files in 32901 directories, hashed 1234 (5.6 GB) in 12.3 s (listing 7.90 s)
 ```
 
 On 3 GiB of files already in the page cache, a Debug build takes 0.6 seconds with

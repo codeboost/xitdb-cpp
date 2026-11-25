@@ -34,6 +34,10 @@ int run(const std::vector<std::string> &args, std::ostream &out, std::ostream &e
 /// The speed is left out when it's 0.
 std::string progressLine(const ProgressCounts &counts, double bytesPerSecond, const std::string &dir, size_t width);
 
+/// What a finished scan did and how long it took, such as "Scanned 1234
+/// files in 56 directories, hashed 12 (3.4 GB) in 12.3 s (listing 7.90 s)".
+std::string summaryLine(const ProgressCounts &counts, double seconds, double listingSeconds);
+
 /// Shows a ScanProgress on a terminal, as a single line that is drawn over
 /// each time, and cleared when the reporter is destroyed.
 class ProgressReporter {
@@ -53,8 +57,13 @@ public:
     /// Draws the line now.
     void draw();
 
+    /// Stops redrawing, and replaces the line with `summary`, which stays.
+    void finish(const std::string &summary);
+
 private:
     using Clock = std::chrono::steady_clock;
+
+    void stop();
 
     const ScanProgress &progress_;
     std::ostream &terminal_;

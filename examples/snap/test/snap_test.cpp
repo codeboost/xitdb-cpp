@@ -1013,14 +1013,38 @@ static void testTheProgressReporterDrawsOverItsLineAndClearsItAtTheEnd() {
     }
     CHECK_EQ(resized.str(), "\r\x1b[KScanned 0 files in 1 directory, hashed 0 (0 B)  footage\r\x1b[KScanned 0 files in \r\x1b[K");
 
-    // a take that's over before the first update draws nothing
+    // at the end, the line can be replaced with a summary that stays
+    std::ostringstream finished;
+    {
+        ProgressReporter reporter(progress, finished, 80);
+        reporter.draw();
+        reporter.finish("Done");
+    }
+    CHECK_EQ(finished.str(), "\r\x1b[KScanned 0 files in 1 directory, hashed 0 (0 B)  footage\r\x1b[KDone\n");
+
+    // a take that's over before the first update draws nothing but its
+    // summary, which goes to the terminal, while the results go to `out`
     TempDir work;
     writeFile(work.path / "tree/a.txt", "hello");
     std::ostringstream out, quick;
     CHECK_EQ(snap::run({"--db", (work.path / "snap.xdb").string(), "take", (work.path / "tree").string()}, out, out,
                        t0, &quick),
              0);
-    CHECK_EQ(quick.str(), "");
+    const std::string summary = quick.str();
+    const std::string start = "Scanned 1 file in 1 directory, hashed 1 (5 B) in ";
+    CHECK_EQ(summary.substr(0, start.size()), start);
+    CHECK(summary.find(" s (listing ") != std::string::npos);
+    CHECK_EQ(summary.substr(summary.size() - 4), " s)\n");
+    CHECK_EQ(out.str(), "Snapshot 0 of " + (work.path / "tree").string() + "\n");
+}
+
+static void testTheSummarySaysHowLongItTook() {
+    const ProgressCounts counts{191680, 32901, 1234, 5'600'000'000};
+    const std::string start = "Scanned 191680 files in 32901 directories, hashed 1234 (5.6 GB) in ";
+    CHECK_EQ(summaryLine(counts, 1.234, 0.4), start + "1.23 s (listing 0.40 s)");
+    CHECK_EQ(summaryLine(counts, 12.34, 7.9), start + "12.3 s (listing 7.90 s)");
+    CHECK_EQ(summaryLine(counts, 75.5, 61.0), start + "1 min 15.5 s (listing 1 min 1.0 s)");
+    CHECK_EQ(summaryLine(counts, 3725.0, 0.0), start + "62 min 5.0 s (listing 0.00 s)");
 }
 
 int main() {
@@ -1070,6 +1094,7 @@ int main() {
         testScanCountsItsProgress();
         testTheProgressLineFitsTheTerminal();
         testTheProgressReporterDrawsOverItsLineAndClearsItAtTheEnd();
+        testTheSummarySaysHowLongItTook();
     } catch (const std::exception &error) {
         std::cerr << "unexpected exception: " << error.what() << "\n";
         return 1;

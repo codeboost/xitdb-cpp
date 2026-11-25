@@ -17,6 +17,7 @@
 #include "xitdb.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -117,7 +118,20 @@ public:
         dir_ = std::move(dir);
     }
     void addFile() { files_++; }
-    void setListing(bool listing) { listing_ = listing; }
+    /// Marks the start and the end of the listing, which is timed.
+    void setListing(bool listing) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (listing) {
+            listingStart_ = std::chrono::steady_clock::now();
+        } else {
+            listingTime_ = std::chrono::steady_clock::now() - listingStart_;
+        }
+        listing_ = listing;
+    }
+    double listingSeconds() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return std::chrono::duration<double>(listingTime_).count();
+    }
     void addListed(uint64_t dirs, uint64_t files) {
         listedDirs_ += dirs;
         listedFiles_ += files;
@@ -130,6 +144,8 @@ private:
     std::atomic<bool> listing_{false};
     mutable std::mutex mutex_;
     std::string dir_;
+    std::chrono::steady_clock::time_point listingStart_;
+    std::chrono::steady_clock::duration listingTime_{};
 };
 
 /// How a scan hashes the files it has to read.
