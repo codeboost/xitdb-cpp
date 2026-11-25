@@ -96,9 +96,9 @@ int main() {
         opts.truncate = true;
         xitdb::Database db = xitdb::Database::openFile(path, opts);
 
-        // To get the benefits of immutability, the top-level data structure
-        // must be an ArrayList. Each transaction is stored as an item in
-        // it: a complete copy of the database at a "moment" in time.
+        // The top-level data structure is an ArrayList, so each transaction
+        // is stored as an item in it: a complete copy of the database at a
+        // "moment" in time, which stays readable after later transactions.
         const xitdb::WriteArrayList history(db.rootCursor());
 
         // A transaction. We append the previous moment (there isn't one
@@ -235,11 +235,16 @@ int main() {
         }
 
         // Databases can also live purely in memory. The top-level data can
-        // be a HashMap when history and transactions aren't needed.
+        // be a HashMap when past copies aren't needed. Each write to it is
+        // then a transaction of its own, so runContext groups several.
         {
             xitdb::Database memory = xitdb::Database::openMemory();
             const xitdb::WriteHashMap map(memory.rootCursor());
-            put(map, "answer", xitdb::Int{-42});
+            memory.runContext([](xitdb::WriteCursor &cursor) {
+                const xitdb::WriteHashMap root(cursor);
+                put(root, "answer", xitdb::Int{-42});
+                put(root, "question", "unknown");
+            });
             std::cout << "in memory (" << memory.memoryBytes().size() << " bytes): ";
             print(map.cursor());
             std::cout << "\n";

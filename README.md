@@ -30,7 +30,8 @@ uint64_t answer = moment.getCursor(sha1("answer"))->readUint();
 
 [main.cpp](main.cpp) is a longer tour: nested collections, iteration, cloning, undo, aborting a
 transaction, sorted indexes with pagination and prefix search, streaming large values,
-compaction, and in-memory databases.
+compaction, and in-memory databases. [test.cpp](test.cpp) also shows cursor-scoped
+`freeze`, `runContext` and replication.
 
 ## Examples
 
@@ -79,7 +80,7 @@ rejects the archives Zig creates, so prefer the object unless you link with Zig.
 In xitdb, `HashMap`, `ArrayList` and friends are thin wrappers over two functions, `readPath`
 and `writePath`, which follow a list of steps ("get this key", "append", "write this
 value") from a cursor. The C ABI exposes exactly that, and `xitdb.hpp` rebuilds the
-collections on top the same way `lib.zig` does. The result is a small ABI (about 30
+collections on top the same way `lib.zig` does. The result is a small ABI (about 40
 functions) that still covers the whole library.
 
 ## Coming from the Zig API
@@ -124,8 +125,13 @@ and `SortedSet`.
   pass strings straight to `put`/`append`/`write` rather than storing a `Data` for later.
 * **Cursors and collections are cheap values** that refer to their `Database` and must not
   outlive it.
+* **Every write that starts at the root is a transaction.** With a history list, that's
+  `appendContext`. With any other root, such as a `HashMap`, each write commits on its own,
+  so group them with `Database::runContext`. Write cursors obtained inside a transaction
+  can't be written through after it ends (`ExpectedTxStart`).
 * **Exceptions thrown inside `appendContext` or `runContext` abort the transaction** and are
   rethrown to the caller. (They're carried across the Zig frames in between rather than unwound through them.)
 * **Threads:** a `Database` isn't thread safe, but reads never block writes. Give each reader
-  thread its own instance, opened with `FileOptions::readOnly`. Writes must come from one
+  thread its own instance, opened with `FileOptions::readOnly`. (Opening a file for writing
+  can write to it, as an empty file becomes a new database.) Writes must come from one
   place at a time, so a writable `Database` holds an exclusive file lock while it's open.
