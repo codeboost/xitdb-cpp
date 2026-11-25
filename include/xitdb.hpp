@@ -684,6 +684,13 @@ void writePathContext(const WriteCursor &cursor, std::initializer_list<path::Par
     }
 }
 
+/// Writes a hash map key if its slot is empty, since the key at a given
+/// hash should never change. The lookup and the write are one path, so
+/// they are one transaction even when the map is the root.
+inline void writeKeyIfEmpty(const WriteCursor &map, const Hash &hash, const Data &data) {
+    writePathContext(map, {path::hashMapGetKey(hash)}, [&](WriteCursor &key) { key.writeIfEmpty(data); });
+}
+
 /// What every collection has in common: a cursor pointing at it.
 template <class CursorT>
 class Collection {
@@ -745,7 +752,7 @@ public:
 
     /// Stores the key itself, so that it can be recovered when iterating.
     /// Keys are only written once, since a hash always has the same key.
-    void putKey(const Hash &hash, const Data &data) const { putKeyCursor(hash).writeIfEmpty(data); }
+    void putKey(const Hash &hash, const Data &data) const { detail::writeKeyIfEmpty(cursor_, hash, data); }
     WriteCursor putKeyCursor(const Hash &hash) const { return cursor_.writePath({path::hashMapGetKey(hash)}); }
 
     /// Returns false if the key wasn't there.
@@ -802,7 +809,7 @@ public:
     std::optional<Slot> getSlot(const Hash &hash) const { return readOnly().getSlot(hash); }
     bool contains(const Hash &hash) const { return readOnly().contains(hash); }
 
-    void put(const Hash &hash, const Data &data) const { putCursor(hash).writeIfEmpty(data); }
+    void put(const Hash &hash, const Data &data) const { detail::writeKeyIfEmpty(cursor_, hash, data); }
     WriteCursor putCursor(const Hash &hash) const { return cursor_.writePath({path::hashMapGetKey(hash)}); }
 
     /// Returns false if the key wasn't there.

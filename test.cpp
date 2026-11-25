@@ -492,6 +492,24 @@ static void testRootCursor() {
     CHECK(history.readOnly().slot() == db.rootCursor().slot());
 }
 
+// every write to a root map is a transaction of its own, so a key must be
+// written in the same one as its lookup
+static void testRootHashCollections() {
+    Database mapDb = Database::openMemory();
+    const WriteHashMap map(mapDb.rootCursor());
+    map.put(sha1("key"), Uint{1});
+    map.putKey(sha1("key"), "key");
+    map.putKey(sha1("key"), "ignored");
+    const auto pair = map.getKeyValuePair(sha1("key"));
+    CHECK(pair && pair->keyCursor.readBytes() == "key" && pair->valueCursor.readUint() == 1);
+
+    Database setDb = Database::openMemory();
+    const WriteHashSet set(setDb.rootCursor());
+    set.put(sha1("a"), "a");
+    set.put(sha1("a"), "ignored");
+    CHECK(set.getCursor(sha1("a"))->readBytes() == "a");
+}
+
 // a transaction on a root that isn't a history list
 static void testRunContext() {
     Database db = Database::openMemory();
@@ -622,6 +640,7 @@ int main() {
         testFiles("test.db", "test-compact.db");
         testMemory();
         testRootCursor();
+        testRootHashCollections();
         testRunContext();
         testLinkedArrayListAppendContext();
         {
