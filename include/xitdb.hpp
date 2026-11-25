@@ -968,6 +968,13 @@ public:
     WriteCursor putCursor(int64_t index) const { return cursor_.writePath({path::linkedArrayListGet(index)}); }
     void append(const Data &data) const { cursor_.writePath({path::linkedArrayListAppend(), path::write(data)}); }
     WriteCursor appendCursor() const { return cursor_.writePath({path::linkedArrayListAppend()}); }
+
+    /// Like WriteArrayList::appendContext.
+    template <class Fn>
+    void appendContext(const Data &data, Fn &&fn) const {
+        detail::writePathContext(cursor_, {path::linkedArrayListAppend(), path::write(data)}, std::forward<Fn>(fn));
+    }
+
     void slice(uint64_t offset, uint64_t size) const { cursor_.writePath({path::linkedArrayListSlice(offset, size)}); }
     void concat(const Slot &list) const { cursor_.writePath({path::linkedArrayListConcat(list)}); }
     void insert(int64_t index, const Data &data) const { cursor_.writePath({path::linkedArrayListInsert(index), path::write(data)}); }

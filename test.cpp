@@ -521,12 +521,36 @@ static void testRunContext() {
     CHECK(!map.getCursor(sha1("c")));
 }
 
+// a linked array list can be the history list too
+static void testLinkedArrayListAppendContext() {
+    Database db = Database::openMemory();
+    const WriteLinkedArrayList history(db.rootCursor());
+    const auto addMoment = [&](const char *key) {
+        history.appendContext(history.getSlot(-1), [key](WriteCursor &cursor) { WriteHashMap(cursor).put(sha1(key), key); });
+    };
+    addMoment("a");
+    addMoment("b");
+    CHECK(history.count() == 2);
+    CHECK(!ReadHashMap(*history.getCursor(0)).getCursor(sha1("b")));
+    CHECK(ReadHashMap(*history.getCursor(1)).getCursor(sha1("a"))->readBytes() == "a");
+
+    bool caught = false;
+    try {
+        history.appendContext(history.getSlot(-1), [](WriteCursor &) { throw std::logic_error("nope"); });
+    } catch (const std::logic_error &) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(history.count() == 2);
+}
+
 int main() {
     try {
         testFiles("test.db", "test-compact.db");
         testMemory();
         testRootCursor();
         testRunContext();
+        testLinkedArrayListAppendContext();
     } catch (const std::exception &err) {
         std::cerr << "unexpected exception: " << err.what() << "\n";
         return 1;
