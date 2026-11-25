@@ -22,6 +22,7 @@
 
 #include "xitdb.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -619,6 +620,42 @@ extern "C" inline int xitdbcpp_run_callback(xitdb_cursor *raw, void *userdata) n
     }
 }
 
+namespace detail {
+
+/// Carries a C++ callable, and any exception it throws, across the C ABI.
+template <class Fn>
+struct StreamState {
+    Fn *fn;
+    std::exception_ptr error;
+};
+
+} // namespace detail
+
+// sinks and sources for replication, which also carry exceptions across Zig
+template <class Fn>
+int xitdbcpp_run_sink(const uint8_t *bytes, size_t len, void *userdata) noexcept {
+    auto *state = static_cast<detail::StreamState<Fn> *>(userdata);
+    try {
+        (*state->fn)(std::string_view(reinterpret_cast<const char *>(bytes), len));
+        return 0;
+    } catch (...) {
+        state->error = std::current_exception();
+        return 1;
+    }
+}
+
+template <class Fn>
+int xitdbcpp_run_source(uint8_t *buffer, size_t capacity, size_t *outLen, void *userdata) noexcept {
+    auto *state = static_cast<detail::StreamState<Fn> *>(userdata);
+    try {
+        *outLen = (*state->fn)(reinterpret_cast<char *>(buffer), capacity);
+        return 0;
+    } catch (...) {
+        state->error = std::current_exception();
+        return 1;
+    }
+}
+
 // collections
 
 namespace detail {
@@ -1027,6 +1064,19 @@ struct FileOptions {
     }
 };
 
+/// What a replica tells its source, so the source knows which bytes to
+/// send. See Database::replicaState.
+struct ReplicaState {
+    uint64_t committedSize = 0;
+    /// Of the commit that ends the committed bytes.
+    uint64_t checksum = 0;
+
+    friend bool operator==(const ReplicaState &a, const ReplicaState &b) {
+        return a.committedSize == b.committedSize && a.checksum == b.checksum;
+    }
+    friend bool operator!=(const ReplicaState &a, const ReplicaState &b) { return !(a == b); }
+};
+
 /// The database header. The type of the top-level data is
 /// `rootCursor().tag()`.
 struct Header {
@@ -1106,6 +1156,91 @@ public:
         Header header{raw.file_id, {}, raw.hash_size, raw.version};
         std::memcpy(header.hashId.data(), raw.hash_id, 4);
         return header;
+    }
+
+    // Replication. Committed bytes never change except for a small header,
+    // so a copy of a database (a "replica") is kept up to date by sending
+    // it the bytes it doesn't have yet:
+    //
+    //   ReplicaState state = replica.replicaState();
+    //   uint64_t start = source.replicationStart(state);
+    //   uint64_t end = source.committedSize();
+    //   replica.applyReplicated(start, source.readCommitted(start, end));
+    //
+    // Over a network, the replica sends its state, and the source replies
+    // with `start`, the length, and the bytes, which the overloads taking
+    // callbacks can stream. Only change a replica this way, or the next
+    // sync replaces it.
+
+    ReplicaState replicaState() const {
+        xitdb_replica_state_info raw;
+        detail::check(xitdb_replica_state(db_, &raw));
+        return {raw.committed_size, raw.checksum};
+    }
+
+    /// Where to start sending bytes to a replica in `state`: its committed
+    /// size, or 0 if it must be replaced by a full copy (because it is a
+    /// copy of another database, or has diverged from this one).
+    uint64_t replicationStart(const ReplicaState &state) const {
+        const xitdb_replica_state_info raw{state.committedSize, state.checksum};
+        uint64_t start = 0;
+        detail::check(xitdb_replication_start(db_, &raw, &start));
+        return start;
+    }
+
+    /// The number of bytes that belong to committed transactions.
+    uint64_t committedSize() const {
+        uint64_t size = 0;
+        detail::check(xitdb_committed_size(db_, &size));
+        return size;
+    }
+
+    /// Calls `sink(std::string_view)` with the committed bytes from `start`
+    /// up to `end`, in order, in chunks of any size.
+    template <class Sink>
+    void readCommitted(uint64_t start, uint64_t end, Sink &&sink) const {
+        using SinkT = std::remove_reference_t<Sink>;
+        detail::StreamState<SinkT> state{&sink, nullptr};
+        try {
+            detail::check(xitdb_read_committed(db_, start, end, xitdbcpp_run_sink<SinkT>, &state));
+        } catch (const Error &) {
+            if (state.error) std::rethrow_exception(state.error);
+            throw;
+        }
+    }
+
+    std::string readCommitted(uint64_t start, uint64_t end) const {
+        std::string bytes;
+        readCommitted(start, end, [&](std::string_view chunk) { bytes.append(chunk); });
+        return bytes;
+    }
+
+    /// Commits `len` bytes that came from readCommitted, starting at
+    /// `start`. `source(char *buffer, size_t capacity)` copies up to
+    /// `capacity` of them into `buffer` and returns how many, or 0 if they
+    /// ran out; it is never asked for more than `len` in total. If this
+    /// fails part way, the replica stays at its last commit (unless `start`
+    /// is 0: then it stays empty until a sync succeeds).
+    template <class Source>
+    void applyReplicated(uint64_t start, uint64_t len, Source &&source) {
+        using SourceT = std::remove_reference_t<Source>;
+        detail::StreamState<SourceT> state{&source, nullptr};
+        try {
+            detail::check(xitdb_apply_replicated(db_, start, len, xitdbcpp_run_source<SourceT>, &state));
+        } catch (const Error &) {
+            if (state.error) std::rethrow_exception(state.error);
+            throw;
+        }
+    }
+
+    void applyReplicated(uint64_t start, std::string_view bytes) {
+        size_t offset = 0;
+        applyReplicated(start, bytes.size(), [&](char *buffer, size_t capacity) {
+            const size_t n = std::min(capacity, bytes.size() - offset);
+            std::memcpy(buffer, bytes.data() + offset, n);
+            offset += n;
+            return n;
+        });
     }
 
     /// The contents of an in-memory database. Invalidated by the next write.

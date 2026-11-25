@@ -199,6 +199,25 @@ typedef struct {
     uint16_t version; /* file format version */
 } xitdb_header_info;
 
+/* what a replica tells its source, so the source knows which bytes to send */
+typedef struct {
+    uint64_t committed_size;
+    uint64_t checksum; /* of the commit that ends the committed bytes */
+} xitdb_replica_state_info;
+
+/*
+ * Receives bytes from xitdb_read_committed, in order, in chunks of any
+ * size. Returning nonzero stops it with WriteFailed.
+ */
+typedef int (*xitdb_sink)(const uint8_t *bytes, size_t len, void *userdata);
+
+/*
+ * Supplies bytes to xitdb_apply_replicated: copies at most `capacity` bytes
+ * into `buffer` and sets `*out_len` to how many. Setting it to 0 means the
+ * bytes ran out (EndOfStream). Returning nonzero stops it with ReadFailed.
+ */
+typedef int (*xitdb_source)(uint8_t *buffer, size_t capacity, size_t *out_len, void *userdata);
+
 /* database */
 
 /* buffered, fsync, exclusive lock, hash id "sha1" */
@@ -240,6 +259,39 @@ void xitdb_header(xitdb_db *db, xitdb_header_info *out);
  * next write.
  */
 xitdb_result xitdb_memory_bytes(xitdb_db *db, const uint8_t **out_ptr, size_t *out_len);
+
+/*
+ * Replication. Committed bytes never change except for the root header, so
+ * a copy of a database (a "replica") is kept up to date by sending it the
+ * bytes it doesn't have yet:
+ *
+ *   on the replica: xitdb_replica_state(replica, &state)
+ *   on the source:  xitdb_replication_start(source, &state, &start)
+ *                   xitdb_committed_size(source, &end)
+ *                   xitdb_read_committed(source, start, end, sink, ...)
+ *   on the replica: xitdb_apply_replicated(replica, start, end - start, source, ...)
+ *
+ * When start is 0, the replica is replaced by a full copy of the source.
+ * Only change a replica this way, or the next sync replaces it.
+ */
+xitdb_result xitdb_replica_state(xitdb_db *db, xitdb_replica_state_info *out);
+
+/* where to start sending to a replica in `state`: its committed size, or 0 to replace it */
+xitdb_result xitdb_replication_start(xitdb_db *db, const xitdb_replica_state_info *state, uint64_t *out);
+
+/* the number of bytes that belong to committed transactions */
+xitdb_result xitdb_committed_size(xitdb_db *db, uint64_t *out);
+
+/* sends the committed bytes from `start` up to `end` to `sink` */
+xitdb_result xitdb_read_committed(xitdb_db *db, uint64_t start, uint64_t end, xitdb_sink sink, void *userdata);
+
+/*
+ * Commits `len` bytes from `source`, which must be the bytes that
+ * xitdb_read_committed sent. `source` is never asked for more than `len`
+ * bytes in total. If it fails part way, the replica stays at its last
+ * commit (unless `start` is 0, which empties it until a sync succeeds).
+ */
+xitdb_result xitdb_apply_replicated(xitdb_db *db, uint64_t start, uint64_t len, xitdb_source source, void *userdata);
 
 /* cursor */
 

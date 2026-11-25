@@ -5,7 +5,9 @@
 
 #include "xitdb.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
@@ -551,6 +553,70 @@ static void testLinkedArrayListAppendContext() {
     CHECK(history.count() == 2);
 }
 
+// the four steps of a sync, from xitdb's README
+static void sync(Database &source, Database &replica) {
+    const ReplicaState state = replica.replicaState();
+    const uint64_t start = source.replicationStart(state);
+    const uint64_t end = source.committedSize();
+    replica.applyReplicated(start, source.readCommitted(start, end));
+}
+
+static void testReplication(Database &source, Database &replica) {
+    const auto addMoment = [&](const char *key) { transact(source, [key](const WriteHashMap &moment) { moment.put(sha1(key), key); }); };
+    addMoment("a");
+
+    // a new replica isn't a copy of the source, so it gets all of it
+    CHECK(source.replicationStart(replica.replicaState()) == 0);
+    sync(source, replica);
+    CHECK(replica.header().fileId == source.header().fileId);
+    CHECK(replica.committedSize() == source.committedSize());
+    CHECK((replica.replicaState() == source.replicaState()));
+    CHECK(latest(replica).getCursor(sha1("a"))->readBytes() == "a");
+
+    // after that, only what it doesn't have yet. the bytes can be streamed
+    // in chunks of any size.
+    addMoment("b");
+    const uint64_t start = source.replicationStart(replica.replicaState());
+    const uint64_t end = source.committedSize();
+    CHECK(start == replica.committedSize());
+    CHECK(start < end);
+    std::string bytes;
+    source.readCommitted(start, end, [&](std::string_view chunk) { bytes.append(chunk); });
+    CHECK(bytes.size() == end - start);
+    size_t offset = 0;
+    replica.applyReplicated(start, end - start, [&](char *buffer, size_t capacity) {
+        const size_t n = std::min<size_t>({capacity, 7, bytes.size() - offset});
+        std::memcpy(buffer, bytes.data() + offset, n);
+        offset += n;
+        return n;
+    });
+    CHECK((replica.replicaState() == source.replicaState()));
+    CHECK(latest(replica).getCursor(sha1("b"))->readBytes() == "b");
+
+    // a sync that fails part way leaves the replica at its last commit
+    addMoment("c");
+    const uint64_t from = source.replicationStart(replica.replicaState());
+    const std::string rest = source.readCommitted(from, source.committedSize());
+    size_t given = 0;
+    CHECK_ERROR(replica.applyReplicated(from, rest.size(), [&](char *buffer, size_t capacity) {
+        const size_t n = std::min(capacity, rest.size() / 2 - given);
+        std::memcpy(buffer, rest.data() + given, n);
+        given += n;
+        return n;
+    }), "EndOfStream");
+    CHECK(!latest(replica).getCursor(sha1("c")));
+    sync(source, replica);
+    CHECK(latest(replica).getCursor(sha1("c"))->readBytes() == "c");
+
+    // exceptions thrown by the callbacks are rethrown
+    CHECK_ERROR(source.readCommitted(0, source.committedSize(), [](std::string_view) { throw Error(-1, "Sink"); }), "Sink");
+    CHECK_ERROR(replica.applyReplicated(replica.committedSize(), 1, [](char *, size_t) -> size_t { throw Error(-1, "Source"); }),
+                "Source");
+    CHECK(latest(replica).getCursor(sha1("c"))->readBytes() == "c");
+
+    CHECK_ERROR(source.readCommitted(0, source.committedSize() + 1), "InvalidRange");
+}
+
 int main() {
     try {
         testFiles("test.db", "test-compact.db");
@@ -558,6 +624,20 @@ int main() {
         testRootCursor();
         testRunContext();
         testLinkedArrayListAppendContext();
+        {
+            Database source = Database::openMemory();
+            Database replica = Database::openMemory();
+            testReplication(source, replica);
+        }
+        {
+            FileOptions opts;
+            opts.truncate = true;
+            Database source = Database::openFile("source.db", opts);
+            Database replica = Database::openFile("replica.db", opts);
+            testReplication(source, replica);
+        }
+        std::remove("source.db");
+        std::remove("replica.db");
     } catch (const std::exception &err) {
         std::cerr << "unexpected exception: " << err.what() << "\n";
         return 1;

@@ -141,6 +141,14 @@ const default_file_options: FileOptions = .{
     .buffer_max_size = 0,
 };
 
+pub const ReplicaStateInfo = extern struct {
+    committed_size: u64,
+    checksum: u64,
+};
+
+pub const Sink = *const fn (bytes: [*]const u8, len: usize, userdata: ?*anyopaque) callconv(.c) c_int;
+pub const Source = *const fn (buffer: [*]u8, capacity: usize, out_len: *usize, userdata: ?*anyopaque) callconv(.c) c_int;
+
 pub const HeaderInfo = extern struct {
     file_id: u64,
     hash_id: [4]u8,
@@ -520,6 +528,123 @@ export fn xitdb_header(handle: *Handle, out: *HeaderInfo) void {
             .version = db.header.version,
         },
     }
+}
+
+// replication
+
+/// a writer that hands everything written to it to a C callback
+const SinkWriter = struct {
+    sink: Sink,
+    userdata: ?*anyopaque,
+    interface: std.Io.Writer,
+
+    fn send(self: *SinkWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        if (bytes.len == 0) return;
+        if (self.sink(bytes.ptr, bytes.len, self.userdata) != 0) return error.WriteFailed;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *SinkWriter = @alignCast(@fieldParentPtr("interface", w));
+        try self.send(w.buffered());
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try self.send(bytes);
+            n += bytes.len;
+        }
+        const pattern = data[data.len - 1];
+        for (0..splat) |_| {
+            try self.send(pattern);
+            n += pattern.len;
+        }
+        return n;
+    }
+};
+
+/// a reader that gets its bytes from a C callback
+/// a reader that gets its bytes from a C callback. it never asks for more
+/// than `remaining` bytes, so the source can be a stream that carries more
+/// than the replicated bytes.
+const SourceReader = struct {
+    source: Source,
+    userdata: ?*anyopaque,
+    remaining: u64,
+    interface: std.Io.Reader,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *SourceReader = @alignCast(@fieldParentPtr("interface", r));
+        if (self.remaining == 0) return error.EndOfStream;
+        const dest = limit.min(.limited64(self.remaining)).slice(try w.writableSliceGreedy(1));
+        var len: usize = 0;
+        if (self.source(dest.ptr, dest.len, &len, self.userdata) != 0) return error.ReadFailed;
+        if (len > dest.len) return error.ReadFailed;
+        if (len == 0) return error.EndOfStream;
+        self.remaining -= len;
+        w.advance(len);
+        return len;
+    }
+};
+
+export fn xitdb_replica_state(handle: *Handle, out: *ReplicaStateInfo) c_int {
+    switch (handle.db) {
+        inline else => |*db| {
+            const state = db.replicaState() catch |err| return check(err);
+            out.* = .{ .committed_size = state.committed_size, .checksum = state.checksum };
+            return 0;
+        },
+    }
+}
+
+export fn xitdb_replication_start(handle: *Handle, state: *const ReplicaStateInfo, out: *u64) c_int {
+    switch (handle.db) {
+        inline else => |*db| {
+            out.* = db.replicationStart(.{ .committed_size = state.committed_size, .checksum = state.checksum }) catch |err| return check(err);
+            return 0;
+        },
+    }
+}
+
+export fn xitdb_committed_size(handle: *Handle, out: *u64) c_int {
+    switch (handle.db) {
+        inline else => |*db| {
+            out.* = db.committedSize() catch |err| return check(err);
+            return 0;
+        },
+    }
+}
+
+fn readCommitted(handle: *Handle, start: u64, end: u64, sink: Sink, userdata: ?*anyopaque) !void {
+    var buffer: [STREAM_BUFFER_SIZE]u8 = undefined;
+    var writer: SinkWriter = .{
+        .sink = sink,
+        .userdata = userdata,
+        .interface = .{ .vtable = &.{ .drain = SinkWriter.drain }, .buffer = &buffer },
+    };
+    switch (handle.db) {
+        inline else => |*db| try db.readCommitted(start, end, &writer.interface),
+    }
+    try writer.interface.flush();
+}
+
+export fn xitdb_read_committed(handle: *Handle, start: u64, end: u64, sink: Sink, userdata: ?*anyopaque) c_int {
+    return check(readCommitted(handle, start, end, sink, userdata));
+}
+
+fn applyReplicated(handle: *Handle, start: u64, len: u64, source: Source, userdata: ?*anyopaque) !void {
+    var buffer: [STREAM_BUFFER_SIZE]u8 = undefined;
+    var reader: SourceReader = .{
+        .source = source,
+        .userdata = userdata,
+        .remaining = len,
+        .interface = .{ .vtable = &.{ .stream = SourceReader.stream }, .buffer = &buffer, .seek = 0, .end = 0 },
+    };
+    switch (handle.db) {
+        inline else => |*db| try db.applyReplicated(start, &reader.interface, len),
+    }
+}
+
+export fn xitdb_apply_replicated(handle: *Handle, start: u64, len: u64, source: Source, userdata: ?*anyopaque) c_int {
+    return check(applyReplicated(handle, start, len, source, userdata));
 }
 
 /// the contents of an in-memory database. the pointer is invalidated by

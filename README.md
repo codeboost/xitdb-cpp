@@ -102,6 +102,8 @@ documentation. The translation is mechanical:
 | `try db.runContext(Ctx{})` | `db.runContext([&](xitdb::WriteCursor &c) { ... })` |
 | `try cursor.freeze()` | `cursor.freeze()` |
 | `try cursor.db.freeze()` | `db.freeze()` |
+| `try db.readCommitted(start, end, &writer)` | `db.readCommitted(start, end)`, or pass `[&](std::string_view chunk) { ... }` |
+| `try db.applyReplicated(start, &reader, len)` | `db.applyReplicated(start, bytes)`, or `(start, len, [&](char *buf, size_t cap) { ...; return n; })` |
 | `while (try iter.next()) \|c\|` | `for (const xitdb::ReadCursor &c : list.iterator())` |
 | `error.UnexpectedTag` | `xitdb::Error` whose `what()` is `"UnexpectedTag"` |
 
