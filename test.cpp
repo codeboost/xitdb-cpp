@@ -235,15 +235,18 @@ static void testSortedCollections(Database &db) {
 
 // the "Cloning and Undoing" section of xitdb's README
 static void testCloneAndFreeze(Database &db) {
-    const auto buildCities = [](const WriteHashMap &moment, WriteCursor *freezeWith) {
+    enum class Freeze { Nothing, Database, Cursor };
+    const auto buildCities = [&](const WriteHashMap &moment, Freeze freeze) {
         const WriteArrayList bigCities(moment.putCursor(sha1("big-cities")));
         bigCities.append("New York, NY");
         bigCities.append("Los Angeles, CA");
 
-        if (freezeWith) freezeWith->freeze();
+        if (freeze == Freeze::Database) db.freeze();
 
         WriteCursor citiesCursor = moment.putCursor(sha1("cities"));
         citiesCursor.write(bigCities.slot());
+        if (freeze == Freeze::Cursor) citiesCursor.freeze();
+
         const WriteArrayList cities(citiesCursor);
         cities.append("Charleston, SC");
         cities.append("Louisville, KY");
@@ -252,23 +255,52 @@ static void testCloneAndFreeze(Database &db) {
 
     const WriteArrayList history(db.rootCursor());
     const uint64_t before = history.count();
+    const auto undo = [&] {
+        history.append(history.getSlot(static_cast<int64_t>(before) - 1));
+        CHECK(!latest(db).getCursor(sha1("cities")));
+    };
 
     // data made in the same transaction is still mutable, so the clone's
     // changes show up in the original
-    transact(db, [&](const WriteHashMap &moment) { buildCities(moment, nullptr); });
+    transact(db, [&](const WriteHashMap &moment) { buildCities(moment, Freeze::Nothing); });
     CHECK(countOf("cities") == 4);
     CHECK(countOf("big-cities") == 4);
+    undo();
 
-    // undo
-    history.append(history.getSlot(static_cast<int64_t>(before) - 1));
-    CHECK(!latest(db).getCursor(sha1("cities")));
+    // freezing the database makes everything written so far immutable
+    transact(db, [&](const WriteHashMap &moment) { buildCities(moment, Freeze::Database); });
+    CHECK(countOf("cities") == 4);
+    CHECK(countOf("big-cities") == 2);
+    undo();
 
-    // freezing first makes the original immutable
-    history.appendContext(history.getSlot(-1), [&](WriteCursor &cursor) { buildCities(WriteHashMap(cursor), &cursor); });
+    // so does freezing the clone's cursor, but only for writes through it
+    // (and through the cursors made from it)
+    transact(db, [&](const WriteHashMap &moment) { buildCities(moment, Freeze::Cursor); });
     CHECK(countOf("cities") == 4);
     CHECK(countOf("big-cities") == 2);
 
+    transact(db, [](const WriteHashMap &moment) {
+        const WriteArrayList original(moment.putCursor(sha1("original")));
+        original.append("1");
+
+        WriteCursor frozen = moment.putCursor(sha1("frozen"));
+        frozen.write(original.slot());
+        frozen.freeze();
+        WriteArrayList(frozen).append("2");
+
+        WriteCursor thawed = moment.putCursor(sha1("thawed"));
+        thawed.write(original.slot());
+        WriteArrayList(thawed).append("3");
+    });
+    const auto itemsOf = [&](const char *key) { return readAll(ReadArrayList(*latest(db).getCursor(sha1(key))).iterator()); };
+    CHECK((itemsOf("frozen") == Strings{"1", "2"}));
+    CHECK((itemsOf("thawed") == Strings{"1", "3"}));
+    CHECK((itemsOf("original") == Strings{"1", "3"}));
+
+    // there's nothing to freeze outside of a transaction
     CHECK_ERROR(db.freeze(), "ExpectedTxStart");
+    WriteCursor root = db.rootCursor();
+    CHECK_ERROR(root.freeze(), "ExpectedTxStart");
 }
 
 static void testTransactions(Database &db) {

@@ -77,6 +77,7 @@ typedef struct {
     xitdb_db *db;
     xitdb_slot slot;
     uint64_t position;
+    uint64_t frozen_at; /* see xitdb_cursor_freeze */
     uint8_t has_position;
     uint8_t writable;
 } xitdb_cursor;
@@ -222,7 +223,13 @@ xitdb_result xitdb_compact(xitdb_db *db, const char *path, const xitdb_file_opti
 
 void xitdb_root_cursor(xitdb_db *db, xitdb_cursor *out);
 
-/* makes the data written so far in this transaction immutable */
+/*
+ * Makes the data written so far in this transaction immutable, so that
+ * writes through any cursor copy it instead of changing it in place.
+ * Finish writers first, and get nested write cursors again from the
+ * moment's cursor before writing through them. See xitdb_cursor_freeze for
+ * a freeze that is limited to one cursor.
+ */
 xitdb_result xitdb_freeze(xitdb_db *db);
 
 void xitdb_header(xitdb_db *db, xitdb_header_info *out);
@@ -240,6 +247,15 @@ xitdb_result xitdb_cursor_read_path(const xitdb_cursor *cursor, const xitdb_path
 
 /* follows `parts` from the cursor, creating whatever is missing on the way */
 xitdb_result xitdb_cursor_write_path(const xitdb_cursor *cursor, const xitdb_path_part *parts, size_t len, xitdb_cursor *out);
+
+/*
+ * Makes writes through this cursor, and through cursors made from it
+ * afterward, copy the data written so far in this transaction instead of
+ * changing it in place. Call it after pointing the cursor's slot at data
+ * that is still referred to elsewhere (cloning it). Other cursors keep
+ * writing in place. Updates `cursor`.
+ */
+xitdb_result xitdb_cursor_freeze(xitdb_cursor *cursor);
 
 /* the slot the cursor points at, rereading the root for a root cursor */
 xitdb_result xitdb_cursor_slot(const xitdb_cursor *cursor, xitdb_slot *out);

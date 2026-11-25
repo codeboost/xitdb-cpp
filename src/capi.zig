@@ -35,6 +35,7 @@ pub const Cursor = extern struct {
     db: ?*Handle,
     slot: Slot,
     position: u64,
+    frozen_at: u64,
     has_position: u8,
     writable: u8,
 };
@@ -297,11 +298,14 @@ fn toSlotPointer(cursor: Cursor) !xitdb.SlotPointer {
     };
 }
 
-fn fromSlotPointer(handle: *Handle, slot_ptr: xitdb.SlotPointer, writable: bool) Cursor {
+/// `zig_cursor` is a read-only or read-write `DB(kind).Cursor`
+fn fromZigCursor(handle: *Handle, zig_cursor: anytype, writable: bool) Cursor {
+    const slot_ptr = zig_cursor.slot_ptr;
     return .{
         .db = handle,
         .slot = fromSlot(slot_ptr.slot),
         .position = slot_ptr.position orelse 0,
+        .frozen_at = zig_cursor.frozen_at,
         .has_position = @intFromBool(slot_ptr.position != null),
         .writable = @intFromBool(writable),
     };
@@ -345,10 +349,11 @@ fn CallbackCtx(comptime kind: xitdb.DatabaseKind) type {
         userdata: ?*anyopaque,
 
         pub fn run(self: @This(), cursor: *DB(kind).Cursor(.read_write)) !void {
-            var c_cursor = fromSlotPointer(self.handle, cursor.slot_ptr, true);
+            var c_cursor = fromZigCursor(self.handle, cursor.*, true);
             if (self.callback(&c_cursor, self.userdata) != 0) return error.CallbackFailed;
-            // the callback may have written to the cursor itself
+            // the callback may have written to the cursor itself, or frozen it
             cursor.slot_ptr = try toSlotPointer(c_cursor);
+            cursor.frozen_at = c_cursor.frozen_at;
         }
     };
 }
@@ -406,12 +411,12 @@ fn toPath(comptime kind: xitdb.DatabaseKind, handle: *Handle, parts: ?[*]const P
 }
 
 fn readCursor(comptime kind: xitdb.DatabaseKind, db: *DB(kind), cursor: Cursor) !DB(kind).Cursor(.read_only) {
-    return .{ .slot_ptr = try toSlotPointer(cursor), .db = db };
+    return .{ .slot_ptr = try toSlotPointer(cursor), .db = db, .frozen_at = cursor.frozen_at };
 }
 
 fn writeCursor(comptime kind: xitdb.DatabaseKind, db: *DB(kind), cursor: Cursor) !DB(kind).Cursor(.read_write) {
     if (cursor.writable == 0) return error.WriteNotAllowed;
-    return .{ .slot_ptr = try toSlotPointer(cursor), .db = db };
+    return .{ .slot_ptr = try toSlotPointer(cursor), .db = db, .frozen_at = cursor.frozen_at };
 }
 
 // database
@@ -496,7 +501,7 @@ export fn xitdb_compact(handle: *Handle, path: [*:0]const u8, opts: ?*const File
 
 export fn xitdb_root_cursor(handle: *Handle, out: *Cursor) void {
     switch (handle.db) {
-        inline else => |*db| out.* = fromSlotPointer(handle, db.rootCursor().slot_ptr, !handle.read_only),
+        inline else => |*db| out.* = fromZigCursor(handle, db.rootCursor(), !handle.read_only),
     }
 }
 
@@ -541,7 +546,7 @@ fn readPath(cursor: Cursor, parts: ?[*]const PathPart, len: usize, out: *Cursor,
             const path = try toPath(kind, handle, parts, len, &buffer);
             const zig_cursor = try readCursor(kind, db, cursor);
             if (try zig_cursor.readPath(CallbackCtx(kind), path)) |next| {
-                out.* = fromSlotPointer(handle, next.slot_ptr, false);
+                out.* = fromZigCursor(handle, next, false);
                 found.* = 1;
             } else {
                 found.* = 0;
@@ -558,7 +563,18 @@ fn writePath(cursor: Cursor, parts: ?[*]const PathPart, len: usize, out: *Cursor
             const path = try toPath(kind, handle, parts, len, &buffer);
             const zig_cursor = try writeCursor(kind, db, cursor);
             const next = try zig_cursor.writePath(CallbackCtx(kind), path);
-            out.* = fromSlotPointer(handle, next.slot_ptr, true);
+            out.* = fromZigCursor(handle, next, true);
+        },
+    }
+}
+
+fn freezeCursor(cursor: *Cursor) !void {
+    const handle = cursor.db orelse return error.NullPointer;
+    switch (handle.db) {
+        inline else => |*db, kind| {
+            var zig_cursor = try writeCursor(kind, db, cursor.*);
+            try zig_cursor.freeze();
+            cursor.frozen_at = zig_cursor.frozen_at;
         },
     }
 }
@@ -602,8 +618,8 @@ fn readKeyValuePair(cursor: Cursor, key: *Cursor, value: *Cursor, hash: *Hash) !
     switch (handle.db) {
         inline else => |*db, kind| {
             const kv_pair = try (try readCursor(kind, db, cursor)).readKeyValuePair();
-            key.* = fromSlotPointer(handle, kv_pair.key_cursor.slot_ptr, false);
-            value.* = fromSlotPointer(handle, kv_pair.value_cursor.slot_ptr, false);
+            key.* = fromZigCursor(handle, kv_pair.key_cursor, false);
+            value.* = fromZigCursor(handle, kv_pair.value_cursor, false);
             hash.* = fromHashInt(kv_pair.hash);
         },
     }
@@ -625,6 +641,13 @@ export fn xitdb_cursor_read_path(cursor: *const Cursor, parts: ?[*]const PathPar
 
 export fn xitdb_cursor_write_path(cursor: *const Cursor, parts: ?[*]const PathPart, len: usize, out: *Cursor) c_int {
     return check(writePath(cursor.*, parts, len, out));
+}
+
+/// makes writes through this cursor, and through cursors made from it
+/// afterward, copy what the transaction wrote so far instead of changing it
+/// in place. other cursors keep writing in place.
+export fn xitdb_cursor_freeze(cursor: *Cursor) c_int {
+    return check(freezeCursor(cursor));
 }
 
 /// the slot the cursor points at. a root cursor only holds a snapshot of
@@ -752,7 +775,7 @@ export fn xitdb_writer_finish(writer: *Writer, format_tag: ?*const [2]u8, out: *
         inline else => |*state| {
             state.writer.format_tag = if (format_tag) |tag| tag.* else null;
             state.writer.finish() catch |err| return check(err);
-            out.* = fromSlotPointer(state.handle, state.cursor.slot_ptr, true);
+            out.* = fromZigCursor(state.handle, state.cursor, true);
             return 0;
         },
     }
@@ -817,7 +840,7 @@ export fn xitdb_iter_next(iter: *Iter, out: *Cursor, found: *u8) c_int {
     switch (iter.state) {
         inline else => |*state| {
             if (state.next() catch |err| return check(err)) |next| {
-                out.* = fromSlotPointer(iter.handle, next.slot_ptr, false);
+                out.* = fromZigCursor(iter.handle, next, false);
                 found.* = 1;
             } else {
                 found.* = 0;

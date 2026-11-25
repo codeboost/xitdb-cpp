@@ -99,7 +99,8 @@ documentation. The translation is mechanical:
 | `hashInt("foo")` | `xitdb::sha1("foo")` |
 | `(try map.getCursor(h)).?` | `*map.getCursor(h)` (it's a `std::optional`) |
 | `try list.appendContext(data, Ctx{})` | `list.appendContext(data, [&](xitdb::WriteCursor &c) { ... })` |
-| `try cursor.db.freeze()` | `cursor.freeze()` |
+| `try cursor.freeze()` | `cursor.freeze()` |
+| `try cursor.db.freeze()` | `db.freeze()` |
 | `while (try iter.next()) \|c\|` | `for (const xitdb::ReadCursor &c : list.iterator())` |
 | `error.UnexpectedTag` | `xitdb::Error` whose `what()` is `"UnexpectedTag"` |
 

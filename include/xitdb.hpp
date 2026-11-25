@@ -553,9 +553,13 @@ public:
     /// writer, which updates it when finished.
     inline Writer writer();
 
-    /// Makes everything written so far in this transaction immutable, so
-    /// that it can be cloned without the clone's changes affecting it.
-    void freeze() const { detail::check(xitdb_freeze(raw_.db)); }
+    /// Makes writes through this cursor, and through cursors (and
+    /// collections) made from it afterward, copy everything written so far
+    /// in this transaction instead of changing it in place. Call it after
+    /// writing a clone's slot, so that changing the clone doesn't change
+    /// the original. Other cursors keep writing in place; Database::freeze
+    /// affects them all.
+    void freeze() { detail::check(xitdb_cursor_freeze(&raw_)); }
 
 private:
     friend class Writer;
@@ -1048,7 +1052,11 @@ public:
         return WriteCursor(raw);
     }
 
-    /// See WriteCursor::freeze.
+    /// Makes everything written so far in this transaction immutable, so
+    /// that it can be cloned without the clone's changes affecting it.
+    /// Finish writers first, and make collections and nested write cursors
+    /// again from the moment's cursor before writing through them. See also
+    /// WriteCursor::freeze, which only affects one cursor.
     void freeze() { detail::check(xitdb_freeze(db_)); }
 
     /// Rebuilds the database into a new file holding only the data that is
