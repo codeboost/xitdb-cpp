@@ -43,7 +43,7 @@ links against `xitdb` the way yours would, and is also built by `zig build`.
 
 ## Building
 
-You need Zig 0.16.0, and xitdb checked out next to this directory (see `build.zig.zon`).
+You need Zig 0.17.0, and xitdb checked out next to this directory (see `build.zig.zon`).
 
 ```bash
 zig build run    # build and run main.cpp

@@ -184,11 +184,12 @@ typedef struct {
     uint64_t buffer_max_size; /* flush the buffer beyond this. 0 = default */
 } xitdb_file_options;
 
+/* the type of the top level data is the tag of the root cursor's slot */
 typedef struct {
+    uint64_t file_id; /* random, chosen when the database is created */
     char hash_id[4];
     uint16_t hash_size;
-    uint16_t version;
-    uint8_t tag; /* xitdb_tag of the top level data */
+    uint16_t version; /* file format version */
 } xitdb_header_info;
 
 /* database */

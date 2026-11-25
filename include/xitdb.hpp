@@ -995,11 +995,16 @@ struct FileOptions {
     }
 };
 
+/// The database header. The type of the top-level data is
+/// `rootCursor().tag()`.
 struct Header {
+    /// Random, chosen when the database is created. Replication uses it to
+    /// tell databases apart.
+    uint64_t fileId;
     std::array<char, 4> hashId;
     uint16_t hashSize;
+    /// The file format version.
     uint16_t version;
-    Tag tag;
 };
 
 class Database {
@@ -1051,7 +1056,7 @@ public:
     Header header() const {
         xitdb_header_info raw;
         xitdb_header(db_, &raw);
-        Header header{{}, raw.hash_size, raw.version, static_cast<Tag>(raw.tag)};
+        Header header{raw.file_id, {}, raw.hash_size, raw.version};
         std::memcpy(header.hashId.data(), raw.hash_id, 4);
         return header;
     }

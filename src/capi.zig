@@ -141,10 +141,10 @@ const default_file_options: FileOptions = .{
 };
 
 pub const HeaderInfo = extern struct {
+    file_id: u64,
     hash_id: [4]u8,
     hash_size: u16,
     version: u16,
-    tag: u8,
 };
 
 // handles
@@ -208,7 +208,6 @@ pub const Handle = struct {
     fn bufferedFileOpts(handle: *Handle, opts: FileOptions) xitdb.InitOptsBufferedFile {
         var init_opts: xitdb.InitOptsBufferedFile = .{
             .fsync = opts.fsync != 0,
-            .io = handle.threaded.io(),
             .file = handle.file.?,
             .buffer = &handle.buffer,
             .hash_id = hashId(opts),
@@ -425,11 +424,10 @@ fn openFile(path: [*:0]const u8, opts_maybe: ?*const FileOptions) !*Handle {
     try handle.openFile(path, opts);
 
     if (opts.buffered != 0) {
-        handle.db = .{ .buffered_file = try DB(.buffered_file).init(handle.bufferedFileOpts(opts)) };
+        handle.db = .{ .buffered_file = try DB(.buffered_file).init(handle.threaded.io(), handle.bufferedFileOpts(opts)) };
     } else {
-        handle.db = .{ .file = try DB(.file).init(.{
+        handle.db = .{ .file = try DB(.file).init(handle.threaded.io(), .{
             .fsync = opts.fsync != 0,
-            .io = handle.threaded.io(),
             .file = handle.file.?,
             .hash_id = hashId(opts),
         }) };
@@ -441,7 +439,7 @@ fn openMemory(bytes: ?[*]const u8, len: usize, hash_id: ?*const [4]u8) !*Handle 
     const handle = try Handle.create();
     errdefer handle.destroy();
     try handle.buffer.writer.writeAll(try toBytes(bytes, len));
-    handle.db = .{ .memory = try DB(.memory).init(.{
+    handle.db = .{ .memory = try DB(.memory).init(handle.threaded.io(), .{
         .buffer = &handle.buffer,
         .hash_id = if (hash_id) |id| .fromBytes(id) else .fromBytes("sha1"),
     }) };
@@ -511,10 +509,10 @@ export fn xitdb_freeze(handle: *Handle) c_int {
 export fn xitdb_header(handle: *Handle, out: *HeaderInfo) void {
     switch (handle.db) {
         inline else => |*db| out.* = .{
+            .file_id = db.header.file_id,
             .hash_id = db.header.hash_id.toBytes(),
             .hash_size = db.header.hash_size,
             .version = db.header.version,
-            .tag = @intFromEnum(db.header.tag),
         },
     }
 }

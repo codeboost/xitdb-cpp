@@ -1,7 +1,7 @@
 .{
     .name = .xitdbcpp,
     .version = "0.0.0",
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .xitdb = .{ .path = "../xitdb" },
     },

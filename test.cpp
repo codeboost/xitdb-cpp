@@ -295,8 +295,11 @@ static void testTransactions(Database &db) {
                 "UnexpectedTag");
     CHECK(history.count() == before);
 
-    // committed moments can't be changed in place, only appended to
-    CHECK_ERROR(history.putCursor(-1), "WriteNotAllowed");
+    // committed moments can't be changed in place, only appended to: a
+    // cursor into one outlives the transaction that made it
+    WriteCursor late = history.putCursor(-1);
+    CHECK_ERROR(late.write(Uint{1}), "ExpectedTxStart");
+    CHECK_ERROR(WriteHashMap{late}, "ExpectedTxStart");
     CHECK(history.count() == before);
 }
 
@@ -329,13 +332,15 @@ static void testStreams(Database &db) {
 }
 
 static void testFiles(const std::string &path, const std::string &compactPath) {
+    uint64_t fileId = 0;
     {
         Database db = Database::openFile(path, [] {
             FileOptions opts;
             opts.truncate = true;
             return opts;
         }());
-        CHECK(db.header().tag == Tag::None);
+        CHECK(db.rootCursor().tag() == Tag::None);
+        fileId = db.header().fileId;
 
         testScalars(db);
         testHashCollections(db);
@@ -348,7 +353,9 @@ static void testFiles(const std::string &path, const std::string &compactPath) {
         const Header header = db.header();
         CHECK((header.hashId == std::array<char, 4>{'s', 'h', 'a', '1'}));
         CHECK(header.hashSize == XITDB_HASH_SIZE);
-        CHECK(header.tag == Tag::ArrayList);
+        CHECK(header.version == 2);
+        CHECK(header.fileId == fileId);
+        CHECK(db.rootCursor().tag() == Tag::ArrayList);
 
         // a second, read-only instance sees committed data while the writer
         // is still open, but can't write
@@ -373,6 +380,10 @@ static void testFiles(const std::string &path, const std::string &compactPath) {
     // everything is still there after reopening, and can be added to
     {
         Database db = Database::openFile(path);
+        // the file id is random, chosen when the database is created
+        // the file id is random, chosen when the database is created
+        CHECK(db.header().fileId == fileId);
+        CHECK(Database::openFile(compactPath).header().fileId != fileId);
         const uint64_t before = ReadArrayList(db.rootCursor()).count();
         CHECK(latest(db).getCursor(sha1("int"))->readInt() == -42);
         transact(db, [](const WriteHashMap &moment) { moment.put(sha1("int"), Int{7}); });
@@ -402,15 +413,22 @@ static void testMemory() {
     CHECK(latest(copy).getCursor(sha1("int"))->readInt() == -42);
     CHECK(ReadArrayList(copy.rootCursor()).count() == ReadArrayList(db.rootCursor()).count());
 
-    CHECK_ERROR(Database::openMemory("not a database"), "InvalidDatabase");
+    CHECK_ERROR(Database::openMemory(std::string(64, 'x')), "InvalidDatabase");
 
-    // without a top-level list there are no transactions: writes apply directly
+    // without a top-level list, each write to the root is its own transaction
     Database plain = Database::openMemory();
     const WriteHashMap map(plain.rootCursor());
     map.put(sha1("a"), Uint{1});
+    map.put(sha1("b"), Uint{2});
     CHECK(ReadHashMap(plain.rootCursor()).getCursor(sha1("a"))->readUint() == 1);
-    CHECK_ERROR(plain.compact("unused.db"), "UnexpectedTag");
-    std::remove("unused.db");
+
+    // and compaction keeps the whole root
+    {
+        Database compacted = plain.compact("plain-compact.db");
+        CHECK(compacted.rootCursor().tag() == Tag::HashMap);
+        CHECK(ReadHashMap(compacted.rootCursor()).getCursor(sha1("b"))->readUint() == 2);
+    }
+    std::remove("plain-compact.db");
 }
 
 int main() {
