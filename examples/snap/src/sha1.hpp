@@ -1,6 +1,10 @@
 // A streaming SHA-1, so that files of any size can be hashed in constant
 // memory. (xitdb::sha1 takes its whole input at once, which suits the keys
 // of a hash map but not the contents of a file.)
+//
+// On Apple platforms it is CommonCrypto's, which uses the CPU's SHA-1
+// instructions and is several times faster than the portable version
+// below, and unaffected by debug builds.
 #ifndef SNAP_SHA1_HPP
 #define SNAP_SHA1_HPP
 
@@ -11,9 +15,49 @@
 #include <cstring>
 #include <string>
 
+#if defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
+#include <limits>
+#endif
+
 namespace snap {
 
 using Digest = std::array<uint8_t, 20>;
+
+#if defined(__APPLE__)
+
+// CommonCrypto marks SHA-1 as deprecated because it is unsafe for
+// signatures. snap only uses it to tell file contents apart.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+class Sha1 {
+public:
+    Sha1() { CC_SHA1_Init(&ctx_); }
+
+    void update(const char *data, size_t len) {
+        while (len > 0) {
+            const size_t n = std::min<size_t>(len, std::numeric_limits<CC_LONG>::max());
+            CC_SHA1_Update(&ctx_, data, static_cast<CC_LONG>(n));
+            data += n;
+            len -= n;
+        }
+    }
+
+    /// Call once, after the last update.
+    Digest finish() {
+        Digest digest;
+        CC_SHA1_Final(digest.data(), &ctx_);
+        return digest;
+    }
+
+private:
+    CC_SHA1_CTX ctx_;
+};
+
+#pragma clang diagnostic pop
+
+#else
 
 class Sha1 {
 public:
@@ -102,6 +146,8 @@ private:
     size_t buffered_ = 0;
     uint64_t length_ = 0;
 };
+
+#endif
 
 inline std::string hex(const Digest &digest) {
     static const char digits[] = "0123456789abcdef";
