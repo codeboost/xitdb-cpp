@@ -83,6 +83,11 @@ struct ProgressCounts {
     /// Files hashed so far, and the bytes read to hash them.
     uint64_t hashed = 0;
     uint64_t bytes = 0;
+    /// Files and directories listed so far. A scan lists the whole tree
+    /// first, while `listing` is true, and then goes through the listing.
+    uint64_t listedFiles = 0;
+    uint64_t listedDirs = 0;
+    bool listing = false;
 };
 
 /// What a scan has done so far. The scan updates it as it goes, from
@@ -90,7 +95,9 @@ struct ProgressCounts {
 /// as to show progress.
 class ScanProgress {
 public:
-    ProgressCounts counts() const { return {files_, dirs_, hashed_, bytes_}; }
+    ProgressCounts counts() const {
+        return {files_, dirs_, hashed_, bytes_, listedFiles_, listedDirs_, listing_};
+    }
 
     /// The directory being scanned, relative to the scanned one.
     std::string dir() const {
@@ -110,11 +117,17 @@ public:
         dir_ = std::move(dir);
     }
     void addFile() { files_++; }
+    void setListing(bool listing) { listing_ = listing; }
+    void addListed(uint64_t dirs, uint64_t files) {
+        listedDirs_ += dirs;
+        listedFiles_ += files;
+    }
     void addHashed() { hashed_++; }
     void addBytes(uint64_t n) { bytes_ += n; }
 
 private:
-    std::atomic<uint64_t> files_{0}, dirs_{0}, hashed_{0}, bytes_{0};
+    std::atomic<uint64_t> files_{0}, dirs_{0}, hashed_{0}, bytes_{0}, listedFiles_{0}, listedDirs_{0};
+    std::atomic<bool> listing_{false};
     mutable std::mutex mutex_;
     std::string dir_;
 };
@@ -148,6 +161,14 @@ struct ScanOptions {
 
     /// How many files to hash at the same time, within a directory.
     unsigned jobs = 4;
+
+    /// How many directories to list at the same time. On an exFAT drive
+    /// over USB, 2 listed twice as fast as 1, and more about the same.
+    unsigned listJobs = 4;
+    /// On macOS, directories are listed with getattrlistbulk, which gets
+    /// the names, types, sizes and mtimes of a whole directory per call.
+    /// This lists them with std::filesystem instead, as elsewhere.
+    bool portableListing = false;
 
     /// When set, kept up to date as the scan goes.
     ScanProgress *progress = nullptr;

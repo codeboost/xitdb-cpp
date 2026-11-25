@@ -6,12 +6,24 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+
+#if defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/attr.h>
+#include <sys/stat.h>
+#include <sys/vnode.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -148,30 +160,235 @@ void runAll(std::vector<HashJob> &work, const ScanOptions &options) {
     for (std::thread &thread : pool) thread.join();
 }
 
-struct Child {
-    std::string name;
-    fs::directory_entry entry;
-    bool isDir;
+// listing. a scan first lists the whole tree, several directories at a
+// time, and then goes through the listing. on a drive where each listing
+// costs a round trip, such as exFAT on macOS, which runs as a user-space
+// file system extension, that is where most of a scan's time goes.
+
+/// A directory's directories and regular files, sorted by name, with what
+/// the scan needs to know about each. Symbolic links and special files
+/// (sockets, devices...) are left out.
+struct Listing {
+    struct Entry {
+        std::string name;
+        bool isDir = false;
+        // files only
+        uint64_t size = 0;
+        int64_t mtime = 0;
+        /// A file whose size or mtime couldn't be read, or a directory
+        /// that couldn't be listed.
+        std::error_code ec;
+        /// A directory's own listing.
+        std::unique_ptr<Listing> listing;
+    };
+    std::vector<Entry> entries;
 };
 
-/// The directories and regular files in `dir`, sorted by name. Symbolic
-/// links and special files (sockets, devices...) are skipped.
-std::vector<Child> listDir(const fs::path &dir, std::error_code &ec) {
-    std::vector<Child> children;
+/// Lists `dir` with std::filesystem.
+std::error_code listPortably(const fs::path &dir, std::vector<Listing::Entry> &entries) {
+    std::error_code ec;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         const fs::directory_entry &child = *it;
         std::error_code typeError;
         const fs::file_status status = child.symlink_status(typeError);
         if (typeError) continue;
-        if (fs::is_directory(status) || fs::is_regular_file(status)) {
-            children.push_back({child.path().filename().string(), child, fs::is_directory(status)});
+        Listing::Entry entry;
+        entry.name = child.path().filename().string();
+        if (fs::is_directory(status)) {
+            entry.isDir = true;
+        } else if (fs::is_regular_file(status)) {
+            entry.size = child.file_size(entry.ec);
+            if (!entry.ec) {
+                const fs::file_time_type time = child.last_write_time(entry.ec);
+                if (!entry.ec) entry.mtime = toMillis(time);
+            }
+        } else {
+            continue;
+        }
+        entries.push_back(std::move(entry));
+    }
+    return ec;
+}
+
+#if defined(__APPLE__)
+
+/// Lists `dir` with getattrlistbulk, which returns the attributes of many
+/// entries per call, instead of a call per entry.
+std::error_code listInBulk(const fs::path &dir, std::vector<Listing::Entry> &entries) {
+    errno = 0;
+    const int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return lastError();
+    struct Closer {
+        int fd;
+        ~Closer() { close(fd); }
+    } closer{fd};
+
+    attrlist attributes{};
+    attributes.bitmapcount = ATTR_BIT_MAP_COUNT;
+    attributes.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME;
+    attributes.fileattr = ATTR_FILE_DATALENGTH;
+
+    constexpr size_t bufferSize = 256 << 10;
+    const std::unique_ptr<char[]> buffer = uninitialized(bufferSize);
+    while (true) {
+        errno = 0;
+        // FSOPT_PACK_INVAL_ATTRS keeps every requested attribute in its
+        // place, so that each entry has the same layout. which of them
+        // are valid is in the returned attribute_set_t.
+        const int count = getattrlistbulk(fd, &attributes, buffer.get(), bufferSize, FSOPT_PACK_INVAL_ATTRS);
+        if (count < 0) return lastError();
+        if (count == 0) return {};
+
+        const char *next = buffer.get();
+        for (int i = 0; i < count; i++) {
+            // the layout of each entry, in the order of the attributes' bits
+            const char *p = next;
+            uint32_t length;
+            std::memcpy(&length, p, sizeof length);
+            next += length;
+            p += sizeof length;
+            attribute_set_t returned;
+            std::memcpy(&returned, p, sizeof returned);
+            p += sizeof returned;
+            attrreference_t nameRef;
+            std::memcpy(&nameRef, p, sizeof nameRef);
+            const char *name = p + nameRef.attr_dataoffset;
+            p += sizeof nameRef;
+            fsobj_type_t type;
+            std::memcpy(&type, p, sizeof type);
+            p += sizeof type;
+            timespec mtime;
+            std::memcpy(&mtime, p, sizeof mtime);
+            p += sizeof mtime;
+            off_t size = 0;
+            if (p + sizeof size <= next) std::memcpy(&size, p, sizeof size);
+
+            if (!(returned.commonattr & ATTR_CMN_NAME) || !(returned.commonattr & ATTR_CMN_OBJTYPE)) continue;
+            Listing::Entry entry;
+            entry.name = name;
+            if (type == VDIR) {
+                entry.isDir = true;
+            } else if (type == VREG) {
+                if ((returned.commonattr & ATTR_CMN_MODTIME) && (returned.fileattr & ATTR_FILE_DATALENGTH)) {
+                    entry.size = static_cast<uint64_t>(size);
+                    // as std::filesystem's file_clock: rounded down to the
+                    // millisecond, which tv_nsec, never negative, allows
+                    entry.mtime = static_cast<int64_t>(mtime.tv_sec) * 1000 + mtime.tv_nsec / 1000000;
+                } else {
+                    // the file system couldn't say: ask for this one alone
+                    struct stat st;
+                    if (lstat((dir / entry.name).c_str(), &st) == 0) {
+                        entry.size = static_cast<uint64_t>(st.st_size);
+                        entry.mtime = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000 +
+                                      st.st_mtimespec.tv_nsec / 1000000;
+                    } else {
+                        entry.ec = lastError();
+                    }
+                }
+            } else {
+                continue;
+            }
+            entries.push_back(std::move(entry));
         }
     }
-    if (ec) return {};
+}
+
+#endif
+
+std::error_code listDir(const fs::path &dir, Listing &listing, const ScanOptions &options) {
+    std::error_code ec;
+    try {
+#if defined(__APPLE__)
+        ec = options.portableListing ? listPortably(dir, listing.entries) : listInBulk(dir, listing.entries);
+#else
+        (void)options;
+        ec = listPortably(dir, listing.entries);
+#endif
+    } catch (const std::bad_alloc &) {
+        ec = std::make_error_code(std::errc::not_enough_memory);
+    }
+    if (ec) {
+        listing.entries.clear();
+        return ec;
+    }
     // the file system lists them in no particular order. sorting makes the
     // same tree always produce the same database.
-    std::sort(children.begin(), children.end(), [](const Child &a, const Child &b) { return a.name < b.name; });
-    return children;
+    std::sort(listing.entries.begin(), listing.entries.end(),
+              [](const Listing::Entry &a, const Listing::Entry &b) { return a.name < b.name; });
+    return {};
+}
+
+/// Lists the tree at `root`, `options.listJobs` directories at a time.
+/// The listing of a directory that can't be listed is empty, and the error
+/// is in its entry in its parent, or else in the returned error code.
+std::error_code listTree(const fs::path &root, Listing &listing, const ScanOptions &options) {
+    struct Work {
+        fs::path dir;
+        Listing *listing;
+        std::error_code *ec;
+    };
+    std::error_code rootError;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<Work> queue{{root, &listing, &rootError}};
+    size_t busy = 0;
+
+    const auto worker = [&] {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (true) {
+            changed.wait(lock, [&] { return !queue.empty() || busy == 0; });
+            // nothing queued, and nothing being listed that could queue more
+            if (queue.empty()) return;
+            Work work = std::move(queue.front());
+            queue.pop_front();
+            busy++;
+            lock.unlock();
+
+            *work.ec = listDir(work.dir, *work.listing, options);
+            // the entries are sorted and won't move again, so their
+            // listings can be filled in by other threads
+            std::vector<Work> subdirs;
+            uint64_t files = 0;
+            try {
+                for (Listing::Entry &entry : work.listing->entries) {
+                    if (!entry.isDir) {
+                        files++;
+                        continue;
+                    }
+                    entry.listing = std::make_unique<Listing>();
+                    subdirs.push_back({work.dir / entry.name, entry.listing.get(), &entry.ec});
+                }
+            } catch (const std::bad_alloc &) {
+                *work.ec = std::make_error_code(std::errc::not_enough_memory);
+                subdirs.clear();
+            }
+            if (options.progress) options.progress->addListed(1, files);
+
+            lock.lock();
+            busy--;
+            for (Work &subdir : subdirs) {
+                try {
+                    queue.push_back(std::move(subdir));
+                } catch (const std::bad_alloc &) {
+                    // never listed, so skipped as unreadable
+                    *subdir.ec = std::make_error_code(std::errc::not_enough_memory);
+                }
+            }
+            changed.notify_all();
+        }
+    };
+
+    std::vector<std::thread> pool;
+    try {
+        const unsigned threads = std::max(options.listJobs, 1u);
+        pool.reserve(threads);
+        for (unsigned i = 1; i < threads; i++) pool.emplace_back(worker);
+    } catch (const std::exception &) {
+        // out of threads: the ones that did start, and this one, list it all
+    }
+    worker();
+    for (std::thread &thread : pool) thread.join();
+    return rootError;
 }
 
 std::optional<std::string> sampling(const xitdb::ReadHashMap &file) {
@@ -182,14 +399,11 @@ std::optional<std::string> sampling(const xitdb::ReadHashMap &file) {
 
 /// The file's previous node when it can be kept, its new node when it
 /// isn't hashed, or else the job that hashes it.
-std::variant<StoredNode, FileNode, HashJob> scanFile(size_t index, const fs::directory_entry &entry, const OptionalCursor &prev,
-                                           const ScanOptions &options, std::error_code &ec) {
-    HashJob job{index, entry.path(), {}, {}};
-    job.file.size = entry.file_size(ec);
-    if (ec) return job;
-    const fs::file_time_type time = entry.last_write_time(ec);
-    if (ec) return job;
-    job.file.mtime = toMillis(time);
+std::variant<StoredNode, FileNode, HashJob> scanFile(size_t index, const fs::path &path, const Listing::Entry &entry,
+                                                     const OptionalCursor &prev, const ScanOptions &options) {
+    HashJob job{index, path, {}, {}};
+    job.file.size = entry.size;
+    job.file.mtime = entry.mtime;
     if (options.hashing == Hashing::Sampled && options.sampleEvery > 0 && options.sampleSize > 0 &&
         job.file.size > options.sampleAbove) {
         job.file.sampling = std::to_string(options.sampleSize) + "/" + std::to_string(options.sampleEvery);
@@ -212,8 +426,9 @@ std::variant<StoredNode, FileNode, HashJob> scanFile(size_t index, const fs::dir
     return job;
 }
 
-/// `dir` is the directory's path relative to the scanned one, for progress.
-Node scanDir(const std::string &dir, const std::vector<Child> &children, const OptionalCursor &prev,
+/// `path` is where the directory is, and `dir` its path relative to the
+/// scanned one, for progress.
+Node scanDir(const fs::path &path, const std::string &dir, const Listing &listing, const OptionalCursor &prev,
              const ScanOptions &options) {
     if (options.progress) options.progress->enter(dir);
     std::optional<xitdb::ReadSortedMap> prevEntries;
@@ -221,22 +436,21 @@ Node scanDir(const std::string &dir, const std::vector<Child> &children, const O
 
     // subdirectories are scanned right away. the files that need hashing
     // are collected and hashed together, in parallel.
-    std::vector<std::optional<Node>> scanned(children.size());
-    std::vector<std::error_code> errors(children.size());
+    const std::vector<Listing::Entry> &entries = listing.entries;
+    std::vector<std::optional<Node>> scanned(entries.size());
+    std::vector<std::error_code> errors(entries.size());
     std::vector<HashJob> work;
-    for (size_t i = 0; i < children.size(); i++) {
-        const Child &child = children[i];
-        const OptionalCursor prevChild = prevEntries ? prevEntries->getCursor(child.name) : std::nullopt;
-        if (child.isDir) {
-            const std::vector<Child> grandchildren = listDir(child.entry.path(), errors[i]);
-            if (!errors[i]) {
-                const std::string path = dir.empty() ? child.name : dir + "/" + child.name;
-                scanned[i] = scanDir(path, grandchildren, prevChild, options);
-            }
+    for (size_t i = 0; i < entries.size(); i++) {
+        const Listing::Entry &entry = entries[i];
+        errors[i] = entry.ec;
+        if (errors[i]) continue;
+        const OptionalCursor prevChild = prevEntries ? prevEntries->getCursor(entry.name) : std::nullopt;
+        if (entry.isDir) {
+            const std::string childDir = dir.empty() ? entry.name : dir + "/" + entry.name;
+            scanned[i] = scanDir(path / entry.name, childDir, *entry.listing, prevChild, options);
         } else {
             if (options.progress) options.progress->addFile();
-            auto result = scanFile(i, child.entry, prevChild, options, errors[i]);
-            if (errors[i]) continue;
+            auto result = scanFile(i, path / entry.name, entry, prevChild, options);
             if (auto *stored = std::get_if<StoredNode>(&result)) {
                 scanned[i] = *stored;
             } else if (auto *file = std::get_if<FileNode>(&result)) {
@@ -259,17 +473,17 @@ Node scanDir(const std::string &dir, const std::vector<Child> &children, const O
     DirNode node;
     if (prevEntries) node.base = prevEntries->slot();
     std::vector<std::string> names;
-    for (size_t i = 0; i < children.size(); i++) {
+    for (size_t i = 0; i < entries.size(); i++) {
         if (errors[i]) {
-            const fs::path &path = children[i].entry.path();
-            if (!options.skipped) throw fs::filesystem_error("Cannot read", path, errors[i]);
+            const fs::path childPath = path / entries[i].name;
+            if (!options.skipped) throw fs::filesystem_error("Cannot read", childPath, errors[i]);
             // left out of `names`, so a previous version is removed below
-            options.skipped->push_back({path, errors[i].message()});
+            options.skipped->push_back({childPath, errors[i].message()});
             continue;
         }
         // an unchanged child is already in the base
-        if (!std::holds_alternative<StoredNode>(*scanned[i])) node.puts.push_back({children[i].name, std::move(*scanned[i])});
-        names.push_back(children[i].name);
+        if (!std::holds_alternative<StoredNode>(*scanned[i])) node.puts.push_back({entries[i].name, std::move(*scanned[i])});
+        names.push_back(entries[i].name);
     }
 
     if (prevEntries) {
@@ -286,10 +500,12 @@ Node scanDir(const std::string &dir, const std::vector<Child> &children, const O
 } // namespace
 
 Node scan(const fs::path &dir, const OptionalCursor &prev, const ScanOptions &options) {
-    std::error_code ec;
-    const std::vector<Child> children = listDir(dir, ec);
+    Listing listing;
+    if (options.progress) options.progress->setListing(true);
+    const std::error_code ec = listTree(dir, listing, options);
+    if (options.progress) options.progress->setListing(false);
     if (ec) throw fs::filesystem_error("Cannot read", dir, ec);
-    return scanDir("", children, prev, options);
+    return scanDir(dir, "", listing, prev, options);
 }
 
 void write(xitdb::WriteCursor cursor, const Node &node) {

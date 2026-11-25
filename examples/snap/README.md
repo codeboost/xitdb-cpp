@@ -107,6 +107,20 @@ It scales the way you'd hope. A first snapshot of 2,000 files (460 MB) takes 1.4
 nearly all of it hashing, and makes a 1.1 MB database. The next one takes 70 milliseconds
 and 632 bytes, and the diff between them 2 milliseconds.
 
+### External drives
+
+On an external drive, listing directories can take longer than anything else. On a 1 TB
+exFAT SSD over USB with 33,000 directories and 192,000 files, listing them took 32 seconds
+with `std::filesystem`, about 1 ms per directory: macOS runs exFAT as a file system
+extension in user space, and each listing is a round trip to it. Reading sizes and mtimes
+cost nothing on top.
+
+So `take` lists the whole tree first, 4 directories at a time, and on macOS with
+`getattrlistbulk`, which returns the names, types, sizes and mtimes of many entries per
+call. On that drive, that takes 7.9 seconds: 14 with one directory at a time, and no
+better than 7.7 with up to 32. While it lists, the progress line says
+`Listing: 12345 files in 678 directories`.
+
 ### Large files
 
 Hashing every byte of a drive full of video means reading all of it, so by default a file
@@ -177,7 +191,8 @@ the list, and each `take` is one transaction.
 
 The three source files map onto the three properties above:
 
-- [`scan`](src/tree.cpp) walks the file system with the previous snapshot's tree in hand. It
+- [`scan`](src/tree.cpp) lists the directory's whole tree in parallel (see
+  [External drives](#external-drives)), then walks the listing with the previous snapshot's tree in hand. It
   returns a tree in memory that describes only what has to be written: whatever didn't
   change is represented by the slot where the previous snapshot stored it. A file whose
   size and mtime are unchanged becomes such a `StoredNode` without being read again (like

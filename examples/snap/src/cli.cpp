@@ -250,14 +250,20 @@ int diffCommand(Store &store, const std::string &from, const std::string &to, st
 } // namespace
 
 std::string progressLine(const ProgressCounts &counts, double bytesPerSecond, const std::string &dir, size_t width) {
+    // the last column is left free, as writing there wraps on some terminals
+    const size_t max = width > 0 ? width - 1 : 0;
+    if (counts.listing) {
+        const std::string line = "Listing: " + plural(counts.listedFiles, "file", "files") + " in " +
+                                 plural(counts.listedDirs, "directory", "directories");
+        return line.substr(0, max);
+    }
+
     std::string line = "Scanned " + plural(counts.files, "file", "files") + " in " +
                        plural(counts.dirs, "directory", "directories") + ", hashed " + std::to_string(counts.hashed) +
                        " (" + formatBytes(static_cast<double>(counts.bytes));
     if (bytesPerSecond > 0) line += ", " + formatBytes(bytesPerSecond) + "/s";
     line += ")";
 
-    // the last column is left free, as writing there wraps on some terminals
-    const size_t max = width > 0 ? width - 1 : 0;
     if (line.size() >= max) return line.substr(0, max);
     const size_t room = max - line.size();
     if (dir.empty() || room < 6) return line;

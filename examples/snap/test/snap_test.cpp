@@ -395,6 +395,7 @@ static void testScanGivesTheSameTreeWithAnyNumberOfJobs() {
         writeFile(dir.path / name, letters(static_cast<size_t>(i) * 40), 1700000000000);
         writeFile(dir.path / "sub" / name, letters(static_cast<size_t>(i) * 7), 1700000000000);
     }
+    for (int i = 0; i < 6; i++) writeFile(dir.path / "sub" / ("d" + std::to_string(i)) / "deeper/x", letters(10));
     writeFile(dir.path / "sub/secret", "s");
     const Unreadable secret(dir.path / "sub/secret");
 
@@ -402,6 +403,7 @@ static void testScanGivesTheSameTreeWithAnyNumberOfJobs() {
     const auto scanWith = [&](unsigned jobs, std::vector<Skipped> &skipped) {
         ScanOptions options = sampling();
         options.jobs = jobs;
+        options.listJobs = jobs;
         options.skipped = &skipped;
         return trees.store(scan(dir.path, std::nullopt, options));
     };
@@ -448,7 +450,7 @@ static void testScanFollowsEntriesThatAreRemovedOrChangeType() {
 }
 
 static FileNode file(uint8_t hash) {
-    FileNode node{1, 1, Digest{}};
+    FileNode node{1, 1, Digest{}, std::nullopt};
     (*node.hash)[0] = hash;
     return node;
 }
@@ -796,6 +798,62 @@ static void testTakeAcceptsHashingOptions() {
     CHECK_EQ(run({"--db", db, "take", "--jobs", "x", treeDir}, t0).code, 2);
 }
 
+// listing
+
+// on macOS, a scan lists directories with getattrlistbulk, which gets the
+// names, types, sizes and mtimes of a whole directory at once. that has to
+// describe the tree exactly as std::filesystem does, or a snapshot taken
+// one way would see every file as changed in a snapshot taken the other.
+static void testBothWaysOfListingDescribeTheSameTree() {
+    using namespace std::chrono;
+    TempDir dir;
+    writeFile(dir.path / "a.txt", "hello", 1700000000000);
+    writeFile(dir.path / "sub/b.txt", "world!", 1);
+    writeFile(dir.path / "sub/deep/c.bin", letters(1000));
+    fs::create_directories(dir.path / "empty");
+    fs::create_symlink("a.txt", dir.path / "link");
+    fs::create_directory_symlink("sub", dir.path / "dirlink");
+    // a sub-millisecond part, which both round down
+    fs::last_write_time(dir.path / "sub/deep/c.bin",
+                        file_clock::from_sys(sys_time<nanoseconds>(nanoseconds(1700000000123999999))));
+
+    Trees trees;
+    ScanOptions portable = sampling(Hashing::None);
+    portable.portableListing = true;
+    const xitdb::ReadCursor a = trees.store(scan(dir.path, std::nullopt, portable));
+    const xitdb::ReadCursor b = trees.store(scan(dir.path, std::nullopt, sampling(Hashing::None)));
+
+    for (const xitdb::ReadCursor &tree : {a, b}) {
+        CHECK_EQ(names(tree), "a.txt empty/ sub/ ");
+        CHECK_EQ(names(*nodeAt(tree, "sub")), "b.txt deep/ ");
+        CHECK_EQ(readFile(*nodeAt(tree, "a.txt")).mtime, 1700000000000);
+        CHECK_EQ(readFile(*nodeAt(tree, "sub/b.txt")).mtime, 1);
+        CHECK_EQ(readFile(*nodeAt(tree, "sub/deep/c.bin")).mtime, 1700000000123);
+        CHECK_EQ(readFile(*nodeAt(tree, "sub/deep/c.bin")).size, 1000u);
+    }
+    CHECK_EQ(describe(diff(a, b).changes), "");
+}
+
+static void testAnUnreadableDirectoryToListIsSkippedEitherWay() {
+    TempDir dir;
+    writeFile(dir.path / "a.txt", "hello");
+    writeFile(dir.path / "locked/x.txt", "x");
+    const Unreadable locked(dir.path / "locked");
+
+    for (const bool portableListing : {true, false}) {
+        std::vector<Skipped> skipped;
+        ScanOptions options;
+        options.portableListing = portableListing;
+        options.skipped = &skipped;
+        Trees trees;
+        CHECK_EQ(names(trees.store(scan(dir.path, std::nullopt, options))), "a.txt ");
+        CHECK_EQ(describe(skipped), (dir.path / "locked").string() + ": Permission denied\n");
+    }
+    // the scanned directory itself has to be readable
+    const Unreadable root(dir.path);
+    CHECK_THROWS(scan(dir.path), fs::filesystem_error);
+}
+
 // no hashes
 
 static void testANoHashScanRecordsOnlySizesAndMtimes() {
@@ -880,6 +938,10 @@ static void testScanCountsItsProgress() {
     CHECK_EQ(counts.hashed, 3u);
     // all of the small files, and 6 samples of 10 bytes of the big one
     CHECK_EQ(counts.bytes, 5u + 6u + 60u);
+    // the tree is listed before it is scanned
+    CHECK_EQ(counts.listedDirs, 2u);
+    CHECK_EQ(counts.listedFiles, 3u);
+    CHECK(!counts.listing);
 
     // nothing to hash the second time
     ScanProgress second;
@@ -897,6 +959,12 @@ static void testScanCountsItsProgress() {
 }
 
 static void testTheProgressLineFitsTheTerminal() {
+    ProgressCounts listing;
+    listing.listing = true;
+    listing.listedFiles = 1234;
+    listing.listedDirs = 56;
+    CHECK_EQ(progressLine(listing, 0, "", 80), "Listing: 1234 files in 56 directories");
+
     const ProgressCounts counts{1234, 56, 12, 3'400'000'000};
     const std::string start = "Scanned 1234 files in 56 directories, hashed 12 (3.4 GB, 450.0 MB/s)";
     CHECK_EQ(progressLine(counts, 450e6, "footage/day3/clips", 120), start + "  footage/day3/clips");
@@ -965,6 +1033,8 @@ int main() {
         testScanKeepsThePreviousNodeForDirectoriesWithoutChanges();
         testScanTrustsSizeAndMtimeOfAPreviouslySeenFile();
         testScanFollowsEntriesThatAreRemovedOrChangeType();
+        testBothWaysOfListingDescribeTheSameTree();
+        testAnUnreadableDirectoryToListIsSkippedEitherWay();
         testScanSamplesFilesAboveTheThreshold();
         testASampledHashChangesWithTheSampledBytesOnly();
         testASampledHashCoversTheWholeLastBlock();
