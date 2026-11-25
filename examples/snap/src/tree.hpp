@@ -78,7 +78,8 @@ struct Skipped {
 };
 
 struct ProgressCounts {
-    /// Files and directories scanned so far.
+    /// Files and directories scanned so far. A file counts once it's done
+    /// with: kept from the previous snapshot, hashed, or skipped.
     uint64_t files = 0;
     uint64_t dirs = 0;
     /// Files hashed so far, and the bytes read to hash them.

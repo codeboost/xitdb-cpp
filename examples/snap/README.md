@@ -155,10 +155,12 @@ A `take` that lasts more than half a second shows its progress on stderr, when s
 terminal: one line, redrawn four times a second, such as
 
 ```
-Scanned 1234 files in 56 directories, hashed 12 (3.4 GB, avg 450.0 MB/s)  footage/day3
+12.3%  Scanned 1463 of 11887 files in 49 directories, hashed 1440 (4.9 GB, avg 50.9 MB/s)  footage/day3
 ```
 
-The size is what was read to hash files, which for sampled ones is only their samples, and
+The tree is listed before it is scanned, so the total is known: the percentage is the share
+of its files that are done with, whether kept from the previous snapshot, hashed or
+skipped. The size is what was read to hash files, which for sampled ones is only their samples, and
 `avg` the average speed of that since the listing ended. It shows after the first second.
 
 When the scan is done, the line is replaced by a summary with the time it took, of which

@@ -137,6 +137,8 @@ struct HashJob {
         } catch (...) {
             ec = std::make_error_code(std::errc::io_error);
         }
+        // done with, hashed or not
+        if (options.progress) options.progress->addFile();
     }
 };
 
@@ -443,18 +445,26 @@ Node scanDir(const fs::path &path, const std::string &dir, const Listing &listin
     for (size_t i = 0; i < entries.size(); i++) {
         const Listing::Entry &entry = entries[i];
         errors[i] = entry.ec;
-        if (errors[i]) continue;
+        if (errors[i]) {
+            // a file that couldn't be listed whole is done with too
+            if (!entry.isDir && options.progress) options.progress->addFile();
+            continue;
+        }
         const OptionalCursor prevChild = prevEntries ? prevEntries->getCursor(entry.name) : std::nullopt;
         if (entry.isDir) {
             const std::string childDir = dir.empty() ? entry.name : dir + "/" + entry.name;
             scanned[i] = scanDir(path / entry.name, childDir, *entry.listing, prevChild, options);
         } else {
-            if (options.progress) options.progress->addFile();
+            // a file counts once it's done with, so that the share of the
+            // listed files that are done is how far the scan has got. one
+            // that has to be hashed is done once it is.
             auto result = scanFile(i, path / entry.name, entry, prevChild, options);
             if (auto *stored = std::get_if<StoredNode>(&result)) {
                 scanned[i] = *stored;
+                if (options.progress) options.progress->addFile();
             } else if (auto *file = std::get_if<FileNode>(&result)) {
                 scanned[i] = std::move(*file);
+                if (options.progress) options.progress->addFile();
             } else {
                 work.push_back(std::move(std::get<HashJob>(result)));
             }

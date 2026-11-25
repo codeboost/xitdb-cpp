@@ -199,14 +199,20 @@ static void testScanSkipsAndReportsWhatItCannotRead() {
     const Unreadable secretFile(dir.path / "secret.txt");
 
     std::vector<Skipped> skipped;
+    ScanProgress progress;
     ScanOptions options;
     options.skipped = &skipped;
+    options.progress = &progress;
     Trees trees;
     const xitdb::ReadCursor tree = trees.store(scan(dir.path, std::nullopt, options));
 
     CHECK_EQ(names(tree), "a.txt ");
     CHECK_EQ(describe(skipped), (dir.path / "locked").string() + ": Permission denied\n" +
                                     (dir.path / "secret.txt").string() + ": Permission denied\n");
+    // a skipped file is done with too, so that the scan gets to 100%. the
+    // files in the locked directory were never listed, so never counted.
+    CHECK_EQ(progress.counts().listedFiles, 2u);
+    CHECK_EQ(progress.counts().files, 2u);
 }
 
 static void testScanOfAnUnchangedDirectoryIsThePreviousTreeItself() {
@@ -964,6 +970,16 @@ static void testTheProgressLineFitsTheTerminal() {
     listing.listedFiles = 1234;
     listing.listedDirs = 56;
     CHECK_EQ(progressLine(listing, 0, "", 80), "Listing: 1234 files in 56 directories");
+
+    // once the tree is listed, the share of its files that are done, rounded
+    // down so that 100% means all of them
+    ProgressCounts scanning{1463, 49, 1440, 4'900'000'000, 11887, 3000, false};
+    CHECK_EQ(progressLine(scanning, 50.9e6, "Raw Footage", 120),
+             "12.3%  Scanned 1463 of 11887 files in 49 directories, hashed 1440 (4.9 GB, avg 50.9 MB/s)  Raw Footage");
+    scanning.files = 11886;
+    CHECK_EQ(progressLine(scanning, 0, "", 120).substr(0, 7), "99.9%  ");
+    scanning.files = 11887;
+    CHECK_EQ(progressLine(scanning, 0, "", 120).substr(0, 7), "100.0% ");
 
     const ProgressCounts counts{1234, 56, 12, 3'400'000'000};
     // the speed is an average since the scan started

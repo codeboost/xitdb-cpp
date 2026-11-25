@@ -291,9 +291,18 @@ std::string progressLine(const ProgressCounts &counts, double bytesPerSecond, co
         return line.substr(0, max);
     }
 
-    std::string line = "Scanned " + plural(counts.files, "file", "files") + " in " +
-                       plural(counts.dirs, "directory", "directories") + ", hashed " + std::to_string(counts.hashed) +
-                       " (" + formatBytes(static_cast<double>(counts.bytes));
+    // the tree is listed before it's scanned, so the scan knows how many
+    // files there are to go through. rounded down: 100% is all of them.
+    std::string line;
+    if (counts.listedFiles > 0) {
+        const uint64_t tenths = std::min<uint64_t>(counts.files, counts.listedFiles) * 1000 / counts.listedFiles;
+        line = std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + "%  Scanned " +
+               std::to_string(counts.files) + " of " + plural(counts.listedFiles, "file", "files");
+    } else {
+        line = "Scanned " + plural(counts.files, "file", "files");
+    }
+    line += " in " + plural(counts.dirs, "directory", "directories") + ", hashed " + std::to_string(counts.hashed) +
+            " (" + formatBytes(static_cast<double>(counts.bytes));
     if (bytesPerSecond > 0) line += ", avg " + formatBytes(bytesPerSecond) + "/s";
     line += ")";
 
