@@ -20,12 +20,13 @@ namespace snap {
 const char *const usage =
     "usage: snap [--db FILE] COMMAND [ARGS]\n"
     "\n"
-    "  take [--full-hash] [--jobs N] [DIR]\n"
+    "  take [--full-hash | --no-hash] [--jobs N] [DIR]\n"
     "                       snapshot DIR (default: current directory) and\n"
     "                       summarize what changed since its previous snapshot.\n"
     "                       Files over 64 MiB get a sampled hash of 64 KiB from\n"
-    "                       every 10 MiB, unless --full-hash. N files (default 4)\n"
-    "                       are hashed at a time.\n"
+    "                       every 10 MiB, unless --full-hash. --no-hash records\n"
+    "                       only sizes and mtimes. N files (default 4) are\n"
+    "                       hashed at a time.\n"
     "  list                 list snapshots\n"
     "  ls [--at ID] [PATH]  list PATH inside snapshot ID (default: latest, root)\n"
     "  diff ID ID           compare two snapshots\n"
@@ -38,6 +39,7 @@ struct Options {
     std::optional<std::string> db;
     std::optional<std::string> at;
     bool fullHash = false;
+    bool noHash = false;
     std::optional<std::string> jobs;
     std::vector<std::string> args;
 };
@@ -52,6 +54,8 @@ Options parseArgs(const std::vector<std::string> &args) {
             options.at = args[++i];
         } else if (args[i] == "--full-hash") {
             options.fullHash = true;
+        } else if (args[i] == "--no-hash") {
+            options.noHash = true;
         } else if (args[i] == "--jobs" && hasValue) {
             options.jobs = args[++i];
         } else {
@@ -352,12 +356,13 @@ int run(const std::vector<std::string> &args, std::ostream &out, std::ostream &e
 
     const bool known = command == "take" || command == "list" || command == "ls" || command == "diff";
     ScanOptions scanOptions;
-    scanOptions.fullHash = options.fullHash;
+    if (options.fullHash) scanOptions.hashing = Hashing::Full;
+    if (options.noHash) scanOptions.hashing = Hashing::None;
     std::optional<uint64_t> jobs;
     if (options.jobs) jobs = parseId(*options.jobs);
     if (jobs) scanOptions.jobs = static_cast<unsigned>(std::min<uint64_t>(*jobs, 256));
     const bool badJobs = options.jobs && (!jobs || *jobs == 0);
-    if (!known || (command == "diff" && params.size() != 2) || badJobs) {
+    if (!known || (command == "diff" && params.size() != 2) || badJobs || (options.fullHash && options.noHash)) {
         err << usage << "\n";
         return 2;
     }

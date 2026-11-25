@@ -6,7 +6,8 @@
 //   directory   SortedMap   name -> node
 //   file        HashMap     "size"     -> uint
 //                           "mtime"    -> int, milliseconds since the epoch
-//                           "hash"     -> the 20 bytes of the content's sha1
+//                           "hash"     -> the 20 bytes of the content's sha1,
+//                                         unless the file was scanned without
 //                           "sampling" -> only for a sampled hash (see
 //                                         ScanOptions), such as "65536/10485760"
 #ifndef SNAP_TREE_HPP
@@ -41,7 +42,8 @@ struct StoredNode {
 struct FileNode {
     uint64_t size;
     int64_t mtime;
-    Digest hash;
+    /// None when the scan was asked not to hash (Hashing::None).
+    std::optional<Digest> hash;
     /// For a sampled hash, how it was sampled: "SIZE/EVERY", in bytes.
     /// Hashes are only comparable when this is the same.
     std::optional<std::string> sampling;
@@ -117,6 +119,17 @@ private:
     std::string dir_;
 };
 
+/// How a scan hashes the files it has to read.
+enum class Hashing {
+    /// Files over ScanOptions::sampleAbove get a sampled hash, and the
+    /// others a full one.
+    Sampled,
+    /// Every byte of every file.
+    Full,
+    /// Not at all: only sizes and mtimes are recorded, and nothing is read.
+    None,
+};
+
 struct ScanOptions {
     /// When set, files and directories inside the scanned directory that
     /// can't be read are left out of the tree and added to it. Otherwise
@@ -131,8 +144,7 @@ struct ScanOptions {
     uint64_t sampleAbove = 64 << 20;
     uint64_t sampleEvery = 10 << 20;
     uint64_t sampleSize = 64 << 10;
-    /// Hash every byte of every file instead.
-    bool fullHash = false;
+    Hashing hashing = Hashing::Sampled;
 
     /// How many files to hash at the same time, within a directory.
     unsigned jobs = 4;
@@ -144,8 +156,9 @@ struct ScanOptions {
 /// Describes directory `dir`. With `prev`, the node of `dir` in an earlier
 /// snapshot, files whose size and mtime are unchanged are not read again
 /// (like git's index), and every subtree without changes comes back as a
-/// StoredNode. A file keeps a sampled hash that way only if it would be
-/// sampled the same way again.
+/// StoredNode. A file keeps a hash that way only if it is as good as the
+/// one the scan would make: a full hash always is, a sampled one if it is
+/// sampled the same way, and no hash only for Hashing::None.
 ///
 /// `dir` itself being unreadable throws a std::filesystem::filesystem_error.
 Node scan(const std::filesystem::path &dir, const std::optional<xitdb::ReadCursor> &prev = std::nullopt,

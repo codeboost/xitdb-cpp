@@ -96,7 +96,7 @@ struct Trees {
     }
 };
 
-static std::string hashAt(const xitdb::ReadCursor &tree, const std::string &path) { return hex(readFile(*nodeAt(tree, path)).hash); }
+static std::string hashAt(const xitdb::ReadCursor &tree, const std::string &path) { return hex(readFile(*nodeAt(tree, path)).hash.value()); }
 
 static std::string names(const xitdb::ReadCursor &dir) {
     std::string result;
@@ -161,14 +161,14 @@ static void testScanDescribesFilesAndDirectories() {
     const FileNode a = readFile(*nodeAt(tree, "a.txt"));
     CHECK_EQ(a.size, 5u);
     CHECK_EQ(a.mtime, 1700000000000);
-    CHECK_EQ(hex(a.hash), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
+    CHECK_EQ(hex(a.hash.value()), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
 
     CHECK_EQ(names(*nodeAt(tree, "empty")), "");
     CHECK_EQ(names(*nodeAt(tree, "sub")), "b.txt ");
     const FileNode b = readFile(*nodeAt(tree, "sub/b.txt"));
     CHECK_EQ(b.size, 6u);
     CHECK_EQ(b.mtime, 1700000001000);
-    CHECK_EQ(hex(b.hash), "a6794c8314ad6aeb08ed149660ee3fefbcda5e6c");
+    CHECK_EQ(hex(b.hash.value()), "a6794c8314ad6aeb08ed149660ee3fefbcda5e6c");
 }
 
 /// Takes away all permissions from `path` until the end of the test, so
@@ -268,12 +268,12 @@ static void testScanTrustsSizeAndMtimeOfAPreviouslySeenFile() {
 // sampled hashes
 
 /// Samples files over 100 bytes: 10 bytes from every 100.
-static ScanOptions sampling(bool fullHash = false) {
+static ScanOptions sampling(Hashing hashing = Hashing::Sampled) {
     ScanOptions options;
     options.sampleAbove = 100;
     options.sampleEvery = 100;
     options.sampleSize = 10;
-    options.fullHash = fullHash;
+    options.hashing = hashing;
     return options;
 }
 
@@ -305,7 +305,7 @@ static void testScanSamplesFilesAboveTheThreshold() {
     expected.update(size, sizeof size);
     for (const size_t offset : {0, 100, 200, 300, 400, 440}) expected.update(big.data() + offset, 10);
     const FileNode file = readFile(*nodeAt(tree, "big.bin"));
-    CHECK_EQ(hex(file.hash), hex(expected.finish()));
+    CHECK_EQ(hex(file.hash.value()), hex(expected.finish()));
     CHECK_EQ(file.sampling.value_or("none"), "10/100");
 
     // up to the threshold, every byte is hashed
@@ -351,7 +351,7 @@ static void testAFullHashScanHashesEveryByteOfLargeFiles() {
     writeFile(dir.path / "big.bin", letters(450), 1700000000000);
 
     Trees trees;
-    const xitdb::ReadCursor tree = trees.store(scan(dir.path, std::nullopt, sampling(true)));
+    const xitdb::ReadCursor tree = trees.store(scan(dir.path, std::nullopt, sampling(Hashing::Full)));
     CHECK(!readFile(*nodeAt(tree, "big.bin")).sampling);
     CHECK_EQ(hashAt(tree, "big.bin"), sha1Hex(letters(450)));
 }
@@ -364,7 +364,7 @@ static void testAFullHashScanReplacesSampledHashes() {
 
     Trees trees;
     const xitdb::ReadCursor sampled = trees.store(scan(dir.path, std::nullopt, sampling()));
-    const Node full = scan(dir.path, sampled, sampling(true));
+    const Node full = scan(dir.path, sampled, sampling(Hashing::Full));
     CHECK(!std::holds_alternative<StoredNode>(full));
     const xitdb::ReadCursor next = trees.store(full);
     CHECK_EQ(hashAt(next, "big.bin"), sha1Hex(letters(450)));
@@ -380,7 +380,7 @@ static void testDiffComparesSampledAndFullHashesBySizeAndMtime() {
 
     Trees trees;
     const xitdb::ReadCursor sampled = trees.store(scan(dir.path, std::nullopt, sampling()));
-    const xitdb::ReadCursor full = trees.store(scan(dir.path, sampled, sampling(true)));
+    const xitdb::ReadCursor full = trees.store(scan(dir.path, sampled, sampling(Hashing::Full)));
     CHECK_EQ(describe(diff(sampled, full).changes), "");
 
     writeFile(dir.path / "big.bin", letters(450), 1700000001000);
@@ -448,8 +448,8 @@ static void testScanFollowsEntriesThatAreRemovedOrChangeType() {
 }
 
 static FileNode file(uint8_t hash) {
-    FileNode node{1, 1, {}};
-    node.hash[0] = hash;
+    FileNode node{1, 1, Digest{}};
+    (*node.hash)[0] = hash;
     return node;
 }
 
@@ -516,7 +516,7 @@ static void testTakeRecordsASnapshotThatListsAndReadsBack() {
     const FileNode a = readFile(*nodeAt(store.snapshot(0)->tree, "a.txt"));
     CHECK_EQ(a.size, 5u);
     CHECK_EQ(a.mtime, 1700000000000);
-    CHECK_EQ(hex(a.hash), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
+    CHECK_EQ(hex(a.hash.value()), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
     CHECK(!store.snapshot(1));
 }
 
@@ -796,6 +796,71 @@ static void testTakeAcceptsHashingOptions() {
     CHECK_EQ(run({"--db", db, "take", "--jobs", "x", treeDir}, t0).code, 2);
 }
 
+// no hashes
+
+static void testANoHashScanRecordsOnlySizesAndMtimes() {
+    TempDir dir;
+    writeFile(dir.path / "small.txt", "hello", 1700000000000);
+    writeFile(dir.path / "big.bin", letters(450), 1700000000000);
+
+    Trees trees;
+    ScanProgress progress;
+    ScanOptions options = sampling(Hashing::None);
+    options.progress = &progress;
+    const xitdb::ReadCursor tree = trees.store(scan(dir.path, std::nullopt, options));
+    for (const char *name : {"small.txt", "big.bin"}) {
+        const FileNode file = readFile(*nodeAt(tree, name));
+        CHECK(!file.hash);
+        CHECK(!file.sampling);
+        CHECK_EQ(file.mtime, 1700000000000);
+    }
+    CHECK_EQ(readFile(*nodeAt(tree, "big.bin")).size, 450u);
+    CHECK_EQ(progress.counts().files, 2u);
+    CHECK_EQ(progress.counts().hashed, 0u);
+    CHECK_EQ(progress.counts().bytes, 0u);
+}
+
+// any hash is better than none, so a no-hash scan keeps them. a scan that
+// hashes doesn't keep a file without one.
+static void testANoHashScanKeepsHashesAndAHashingScanAddsThem() {
+    TempDir dir;
+    writeFile(dir.path / "a.txt", "hello", 1700000000000);
+
+    Trees trees;
+    const xitdb::ReadCursor hashed = trees.store(scan(dir.path, std::nullopt, sampling()));
+    CHECK(std::holds_alternative<StoredNode>(scan(dir.path, hashed, sampling(Hashing::None))));
+
+    const xitdb::ReadCursor unhashed = trees.store(scan(dir.path, std::nullopt, sampling(Hashing::None)));
+    CHECK(std::holds_alternative<StoredNode>(scan(dir.path, unhashed, sampling(Hashing::None))));
+    const Node rehashed = scan(dir.path, unhashed, sampling());
+    CHECK(!std::holds_alternative<StoredNode>(rehashed));
+    CHECK_EQ(hashAt(trees.store(rehashed), "a.txt"), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
+}
+
+static void testDiffComparesAFileWithoutAHashBySizeAndMtime() {
+    TempDir dir;
+    writeFile(dir.path / "a.txt", "hello", 1700000000000);
+
+    Trees trees;
+    const xitdb::ReadCursor unhashed = trees.store(scan(dir.path, std::nullopt, sampling(Hashing::None)));
+    const xitdb::ReadCursor hashed = trees.store(scan(dir.path, unhashed, sampling()));
+    CHECK_EQ(describe(diff(unhashed, hashed).changes), "");
+
+    writeFile(dir.path / "a.txt", "HELLO", 1700000001000);
+    const xitdb::ReadCursor changed = trees.store(scan(dir.path, hashed, sampling(Hashing::None)));
+    CHECK_EQ(describe(diff(hashed, changed).changes), "M a.txt\n");
+}
+
+static void testTakeAcceptsNoHashButNotWithFullHash() {
+    TempDir work;
+    const std::string treeDir = (work.path / "tree").string();
+    const std::string db = (work.path / "snap.xdb").string();
+    writeFile(work.path / "tree/a.txt", "hello");
+
+    CHECK_RUN(run({"--db", db, "take", "--no-hash", treeDir}, t0), 0, "Snapshot 0 of " + treeDir + "\n");
+    CHECK_EQ(run({"--db", db, "take", "--no-hash", "--full-hash", treeDir}, t0).code, 2);
+}
+
 // progress
 
 static void testScanCountsItsProgress() {
@@ -926,6 +991,11 @@ int main() {
         testTakeSummarizesChangesSinceThePreviousSnapshotOfTheSameDirectory();
         testTakeReportsWhatItSkipped();
         testTakeAcceptsHashingOptions();
+
+        testANoHashScanRecordsOnlySizesAndMtimes();
+        testANoHashScanKeepsHashesAndAHashingScanAddsThem();
+        testDiffComparesAFileWithoutAHashBySizeAndMtime();
+        testTakeAcceptsNoHashButNotWithFullHash();
 
         testScanCountsItsProgress();
         testTheProgressLineFitsTheTerminal();

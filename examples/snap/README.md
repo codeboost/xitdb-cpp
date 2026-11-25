@@ -23,6 +23,12 @@ With Zig, from the top of the repository:
 zig build snap -- take ~/projects/xitdbcpp/src
 ```
 
+That is a debug build. For large trees, a release build scans about 3 times as fast:
+
+```bash
+zig build snap -Doptimize=ReleaseFast -- take /Volumes/Footage
+```
+
 
 `zig build` also installs it as `zig-out/bin/snap`. With CMake it is built along with
 everything else, as `examples/snap/snap` in the build directory, or by itself:
@@ -39,12 +45,13 @@ and each refuses the other's file.)
 ```
 snap [--db FILE] COMMAND [ARGS]
 
-  take [--full-hash] [--jobs N] [DIR]
+  take [--full-hash | --no-hash] [--jobs N] [DIR]
                        snapshot DIR (default: current directory) and
                        summarize what changed since its previous snapshot.
                        Files over 64 MiB get a sampled hash of 64 KiB from
-                       every 10 MiB, unless --full-hash. N files (default 4)
-                       are hashed at a time.
+                       every 10 MiB, unless --full-hash. --no-hash records
+                       only sizes and mtimes. N files (default 4) are
+                       hashed at a time.
   list                 list snapshots
   ls [--at ID] [PATH]  list PATH inside snapshot ID (default: latest, root)
   diff ID ID           compare two snapshots
@@ -114,6 +121,19 @@ sampled snapshots keep those full hashes.
 Each file records whether its hash is sampled. `diff` only compares hashes of the same kind;
 between a sampled and a full one, it compares size and mtime instead.
 
+`take --no-hash` reads no file at all, only directories, and records sizes and mtimes. It
+shows how fast the scan itself is, and is enough when only additions, removals and
+size or mtime changes matter. It keeps the hashes that earlier snapshots recorded for
+unchanged files, and a later `take` without it hashes the files that have none. `diff`
+compares a file without a hash by size and mtime.
+
+On 20,000 small files in 200 directories, a first `take` takes:
+
+| | debug build | ReleaseFast |
+|---|---|---|
+| default | 1.6 s | 0.59 s |
+| `--no-hash` | 0.61 s | 0.13 s |
+
 Files are hashed 4 at a time (`--jobs N`), which keeps an SSD busy. On a spinning disk, parallel
 reads of large files compete for the head, so `--jobs 1` can be faster there.
 
@@ -146,8 +166,9 @@ A tree node is one of two collections, and the tag of its slot says which:
 
 ```
 directory   SortedMap   name -> node
-file        HashMap     "size" -> uint, "mtime" -> int, "hash" -> 20 bytes of sha1,
-                        "sampling" -> "65536/10485760" for a sampled hash only
+file        HashMap     "size" -> uint, "mtime" -> int, "hash" -> 20 bytes of sha1
+                        (none after --no-hash), "sampling" -> "65536/10485760"
+                        for a sampled hash only
 ```
 
 A `SortedMap` keeps its keys in order, so `ls` prints names as it iterates, and `diff` pairs

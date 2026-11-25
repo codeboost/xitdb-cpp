@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <fstream>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <system_error>
@@ -34,6 +35,11 @@ std::error_code lastError() {
     return {error != 0 ? error : EIO, std::generic_category()};
 }
 
+/// A buffer that isn't zeroed first. A std::vector<char> would be, which in
+/// a debug build is a loop over every byte: for a 1 MiB buffer per file,
+/// that made hashing many small files about 60 times slower.
+std::unique_ptr<char[]> uninitialized(size_t size) { return std::unique_ptr<char[]>(new char[size]); }
+
 /// Reads exactly `len` bytes at `offset` into `buffer`.
 bool readAt(std::ifstream &in, uint64_t offset, char *buffer, size_t len, std::error_code &ec) {
     errno = 0;
@@ -53,12 +59,12 @@ std::optional<Digest> hashSamples(std::ifstream &in, uint64_t size, const ScanOp
     for (int i = 0; i < 8; i++) sizeBytes[i] = static_cast<char>(size >> (56 - 8 * i));
     sha1.update(sizeBytes, sizeof sizeBytes);
 
-    std::vector<char> buffer(options.sampleSize);
+    const std::unique_ptr<char[]> buffer = uninitialized(options.sampleSize);
     uint64_t last = 0;
     for (uint64_t offset = 0; offset < size; offset += options.sampleEvery) {
         const size_t len = static_cast<size_t>(std::min(options.sampleSize, size - offset));
-        if (!readAt(in, offset, buffer.data(), len, ec)) return std::nullopt;
-        sha1.update(buffer.data(), len);
+        if (!readAt(in, offset, buffer.get(), len, ec)) return std::nullopt;
+        sha1.update(buffer.get(), len);
         if (options.progress) options.progress->addBytes(len);
         last = offset;
     }
@@ -66,18 +72,21 @@ std::optional<Digest> hashSamples(std::ifstream &in, uint64_t size, const ScanOp
     // moov. the last full block is hashed unless the last sample was it,
     // including when that sample was cut short by the end of the file.
     if (size > options.sampleSize && last != size - options.sampleSize) {
-        if (!readAt(in, size - options.sampleSize, buffer.data(), options.sampleSize, ec)) return std::nullopt;
-        sha1.update(buffer.data(), options.sampleSize);
+        if (!readAt(in, size - options.sampleSize, buffer.get(), options.sampleSize, ec)) return std::nullopt;
+        sha1.update(buffer.get(), options.sampleSize);
         if (options.progress) options.progress->addBytes(options.sampleSize);
     }
     return sha1.finish();
 }
 
-std::optional<Digest> hashAll(std::ifstream &in, const ScanOptions &options, std::error_code &ec) {
+/// `size` is the file's size when it was listed, which only sets the size
+/// of the buffer: the file is read to its end, wherever that is now.
+std::optional<Digest> hashAll(std::ifstream &in, uint64_t size, const ScanOptions &options, std::error_code &ec) {
     Sha1 sha1;
-    std::vector<char> buffer(1 << 20);
-    while (in.read(buffer.data(), static_cast<std::streamsize>(buffer.size())) || in.gcount() > 0) {
-        sha1.update(buffer.data(), static_cast<size_t>(in.gcount()));
+    const size_t capacity = static_cast<size_t>(std::clamp<uint64_t>(size, 4096, 1 << 20));
+    const std::unique_ptr<char[]> buffer = uninitialized(capacity);
+    while (in.read(buffer.get(), static_cast<std::streamsize>(capacity)) || in.gcount() > 0) {
+        sha1.update(buffer.get(), static_cast<size_t>(in.gcount()));
         // per chunk, so that progress moves while a large file is hashed
         if (options.progress) options.progress->addBytes(static_cast<uint64_t>(in.gcount()));
     }
@@ -105,10 +114,10 @@ struct HashJob {
             if (!in) {
                 ec = lastError();
             } else {
-                hash = file.sampling ? hashSamples(in, file.size, options, ec) : hashAll(in, options, ec);
+                hash = file.sampling ? hashSamples(in, file.size, options, ec) : hashAll(in, file.size, options, ec);
             }
             if (hash) {
-                file.hash = *hash;
+                file.hash = hash;
                 if (options.progress) options.progress->addHashed();
             }
         } catch (const std::bad_alloc &) {
@@ -171,9 +180,9 @@ std::optional<std::string> sampling(const xitdb::ReadHashMap &file) {
     return cursor->readBytes();
 }
 
-/// The file's previous node when it can be kept, or else the job that
-/// hashes it.
-std::variant<StoredNode, HashJob> scanFile(size_t index, const fs::directory_entry &entry, const OptionalCursor &prev,
+/// The file's previous node when it can be kept, its new node when it
+/// isn't hashed, or else the job that hashes it.
+std::variant<StoredNode, FileNode, HashJob> scanFile(size_t index, const fs::directory_entry &entry, const OptionalCursor &prev,
                                            const ScanOptions &options, std::error_code &ec) {
     HashJob job{index, entry.path(), {}, {}};
     job.file.size = entry.file_size(ec);
@@ -181,20 +190,25 @@ std::variant<StoredNode, HashJob> scanFile(size_t index, const fs::directory_ent
     const fs::file_time_type time = entry.last_write_time(ec);
     if (ec) return job;
     job.file.mtime = toMillis(time);
-    if (!options.fullHash && options.sampleEvery > 0 && options.sampleSize > 0 && job.file.size > options.sampleAbove) {
+    if (options.hashing == Hashing::Sampled && options.sampleEvery > 0 && options.sampleSize > 0 &&
+        job.file.size > options.sampleAbove) {
         job.file.sampling = std::to_string(options.sampleSize) + "/" + std::to_string(options.sampleEvery);
     }
 
     if (prev && isFile(*prev)) {
         const xitdb::ReadHashMap old(*prev);
-        // a full hash is as good as any, but a sampled one only as good as
-        // the same sampling
+        // any hash is better than none, a full one is as good as any, and
+        // a sampled one is only as good as the same sampling
+        const bool hashed = old.getCursor(xitdb::sha1("hash")).has_value();
         const std::optional<std::string> oldSampling = sampling(old);
+        const bool goodEnough =
+            options.hashing == Hashing::None || (hashed && (!oldSampling || oldSampling == job.file.sampling));
         if (field(old, "size").readUint() == job.file.size && field(old, "mtime").readInt() == job.file.mtime &&
-            (!oldSampling || oldSampling == job.file.sampling)) {
+            goodEnough) {
             return StoredNode{prev->slot()};
         }
     }
+    if (options.hashing == Hashing::None) return std::move(job.file);
     return job;
 }
 
@@ -225,6 +239,8 @@ Node scanDir(const std::string &dir, const std::vector<Child> &children, const O
             if (errors[i]) continue;
             if (auto *stored = std::get_if<StoredNode>(&result)) {
                 scanned[i] = *stored;
+            } else if (auto *file = std::get_if<FileNode>(&result)) {
+                scanned[i] = std::move(*file);
             } else {
                 work.push_back(std::move(std::get<HashJob>(result)));
             }
@@ -290,7 +306,7 @@ void write(xitdb::WriteCursor cursor, const Node &node) {
         const xitdb::WriteHashMap map(cursor);
         put(map, "size", xitdb::Uint{file->size});
         put(map, "mtime", xitdb::Int{file->mtime});
-        put(map, "hash", std::string_view(reinterpret_cast<const char *>(file->hash.data()), file->hash.size()));
+        if (file->hash) put(map, "hash", std::string_view(reinterpret_cast<const char *>(file->hash->data()), file->hash->size()));
         if (file->sampling) put(map, "sampling", *file->sampling);
         return;
     }
@@ -313,9 +329,12 @@ bool isFile(const xitdb::ReadCursor &node) { return node.tag() == xitdb::Tag::Ha
 FileNode readFile(const xitdb::ReadCursor &node) {
     const xitdb::ReadHashMap map(node);
     FileNode file{field(map, "size").readUint(), field(map, "mtime").readInt(), {}};
-    const std::string hash = field(map, "hash").readBytes(file.hash.size());
-    if (hash.size() != file.hash.size()) throw std::runtime_error("Not a snap database: bad hash");
-    std::copy(hash.begin(), hash.end(), file.hash.begin());
+    if (const auto cursor = map.getCursor(xitdb::sha1("hash"))) {
+        const std::string hash = cursor->readBytes(Digest{}.size());
+        if (hash.size() != Digest{}.size()) throw std::runtime_error("Not a snap database: bad hash");
+        file.hash.emplace();
+        std::copy(hash.begin(), hash.end(), file.hash->begin());
+    }
     file.sampling = sampling(map);
     return file;
 }
@@ -400,9 +419,11 @@ void walk(const xitdb::ReadCursor &a, const xitdb::ReadCursor &b, const std::str
         }
     } else if (isFile(a) && isFile(b)) {
         const FileNode fa = readFile(a), fb = readFile(b);
-        // hashes made differently can't be compared, which leaves size
-        // and mtime, as when a scan decides whether to read a file again
-        const bool same = fa.sampling == fb.sampling ? fa.hash == fb.hash : fa.size == fb.size && fa.mtime == fb.mtime;
+        // hashes made differently can't be compared, nor can a missing
+        // one, which leaves size and mtime, as when a scan decides whether
+        // to read a file again
+        const bool comparable = fa.hash && fb.hash && fa.sampling == fb.sampling;
+        const bool same = comparable ? fa.hash == fb.hash : fa.size == fb.size && fa.mtime == fb.mtime;
         if (!same) result.changes.push_back({ChangeKind::Modified, path});
     } else {
         result.changes.push_back({ChangeKind::Modified, path});
