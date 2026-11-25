@@ -117,6 +117,13 @@ between a sampled and a full one, it compares size and mtime instead.
 Files are hashed 4 at a time (`--jobs N`), which keeps an SSD busy. On a spinning disk, parallel
 reads of large files compete for the head, so `--jobs 1` can be faster there.
 
+A `take` that lasts more than half a second shows its progress on stderr, when stderr is a
+terminal: one line, redrawn four times a second and cleared at the end, such as
+
+```
+Scanned 1234 files in 56 directories, hashed 12 (3.4 GB, 450.0 MB/s)  footage/day3
+```
+
 On 3 GiB of files already in the page cache, a Debug build takes 0.6 seconds with
 `--full-hash` (1.5 with `--jobs 1`) and 0.02 seconds sampled. From a drive, a full hash goes at
 the drive's speed.

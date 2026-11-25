@@ -59,6 +59,7 @@ std::optional<Digest> hashSamples(std::ifstream &in, uint64_t size, const ScanOp
         const size_t len = static_cast<size_t>(std::min(options.sampleSize, size - offset));
         if (!readAt(in, offset, buffer.data(), len, ec)) return std::nullopt;
         sha1.update(buffer.data(), len);
+        if (options.progress) options.progress->addBytes(len);
         last = offset;
     }
     // the end of a video file often holds its index, such as an mp4's
@@ -67,15 +68,18 @@ std::optional<Digest> hashSamples(std::ifstream &in, uint64_t size, const ScanOp
     if (size > options.sampleSize && last != size - options.sampleSize) {
         if (!readAt(in, size - options.sampleSize, buffer.data(), options.sampleSize, ec)) return std::nullopt;
         sha1.update(buffer.data(), options.sampleSize);
+        if (options.progress) options.progress->addBytes(options.sampleSize);
     }
     return sha1.finish();
 }
 
-std::optional<Digest> hashAll(std::ifstream &in, std::error_code &ec) {
+std::optional<Digest> hashAll(std::ifstream &in, const ScanOptions &options, std::error_code &ec) {
     Sha1 sha1;
     std::vector<char> buffer(1 << 20);
     while (in.read(buffer.data(), static_cast<std::streamsize>(buffer.size())) || in.gcount() > 0) {
         sha1.update(buffer.data(), static_cast<size_t>(in.gcount()));
+        // per chunk, so that progress moves while a large file is hashed
+        if (options.progress) options.progress->addBytes(static_cast<uint64_t>(in.gcount()));
     }
     if (in.bad()) {
         ec = lastError();
@@ -101,9 +105,12 @@ struct HashJob {
             if (!in) {
                 ec = lastError();
             } else {
-                hash = file.sampling ? hashSamples(in, file.size, options, ec) : hashAll(in, ec);
+                hash = file.sampling ? hashSamples(in, file.size, options, ec) : hashAll(in, options, ec);
             }
-            if (hash) file.hash = *hash;
+            if (hash) {
+                file.hash = *hash;
+                if (options.progress) options.progress->addHashed();
+            }
         } catch (const std::bad_alloc &) {
             ec = std::make_error_code(std::errc::not_enough_memory);
         } catch (...) {
@@ -191,7 +198,10 @@ std::variant<StoredNode, HashJob> scanFile(size_t index, const fs::directory_ent
     return job;
 }
 
-Node scanDir(const std::vector<Child> &children, const OptionalCursor &prev, const ScanOptions &options) {
+/// `dir` is the directory's path relative to the scanned one, for progress.
+Node scanDir(const std::string &dir, const std::vector<Child> &children, const OptionalCursor &prev,
+             const ScanOptions &options) {
+    if (options.progress) options.progress->enter(dir);
     std::optional<xitdb::ReadSortedMap> prevEntries;
     if (prev && isDir(*prev)) prevEntries.emplace(*prev);
 
@@ -205,8 +215,12 @@ Node scanDir(const std::vector<Child> &children, const OptionalCursor &prev, con
         const OptionalCursor prevChild = prevEntries ? prevEntries->getCursor(child.name) : std::nullopt;
         if (child.isDir) {
             const std::vector<Child> grandchildren = listDir(child.entry.path(), errors[i]);
-            if (!errors[i]) scanned[i] = scanDir(grandchildren, prevChild, options);
+            if (!errors[i]) {
+                const std::string path = dir.empty() ? child.name : dir + "/" + child.name;
+                scanned[i] = scanDir(path, grandchildren, prevChild, options);
+            }
         } else {
+            if (options.progress) options.progress->addFile();
             auto result = scanFile(i, child.entry, prevChild, options, errors[i]);
             if (errors[i]) continue;
             if (auto *stored = std::get_if<StoredNode>(&result)) {
@@ -216,6 +230,7 @@ Node scanDir(const std::vector<Child> &children, const OptionalCursor &prev, con
             }
         }
     }
+    if (options.progress && !work.empty()) options.progress->show(dir);
     runAll(work, options);
     for (HashJob &job : work) {
         if (job.ec) {
@@ -258,7 +273,7 @@ Node scan(const fs::path &dir, const OptionalCursor &prev, const ScanOptions &op
     std::error_code ec;
     const std::vector<Child> children = listDir(dir, ec);
     if (ec) throw fs::filesystem_error("Cannot read", dir, ec);
-    return scanDir(children, prev, options);
+    return scanDir("", children, prev, options);
 }
 
 void write(xitdb::WriteCursor cursor, const Node &node) {

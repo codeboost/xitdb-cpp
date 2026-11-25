@@ -796,6 +796,100 @@ static void testTakeAcceptsHashingOptions() {
     CHECK_EQ(run({"--db", db, "take", "--jobs", "x", treeDir}, t0).code, 2);
 }
 
+// progress
+
+static void testScanCountsItsProgress() {
+    TempDir dir;
+    writeFile(dir.path / "a.txt", "hello", 1700000000000);
+    writeFile(dir.path / "sub/b.txt", "world!", 1700000000000);
+    writeFile(dir.path / "sub/big.bin", letters(450), 1700000000000);
+
+    Trees trees;
+    ScanProgress first;
+    ScanOptions options = sampling();
+    options.progress = &first;
+    const xitdb::ReadCursor prev = trees.store(scan(dir.path, std::nullopt, options));
+    ProgressCounts counts = first.counts();
+    CHECK_EQ(counts.dirs, 2u);
+    CHECK_EQ(counts.files, 3u);
+    CHECK_EQ(counts.hashed, 3u);
+    // all of the small files, and 6 samples of 10 bytes of the big one
+    CHECK_EQ(counts.bytes, 5u + 6u + 60u);
+
+    // nothing to hash the second time
+    ScanProgress second;
+    options.progress = &second;
+    scan(dir.path, prev, options);
+    counts = second.counts();
+    CHECK_EQ(counts.dirs, 2u);
+    CHECK_EQ(counts.files, 3u);
+    CHECK_EQ(counts.hashed, 0u);
+    CHECK_EQ(counts.bytes, 0u);
+
+    // the root's own files are hashed after its subdirectories are scanned,
+    // and the root is the directory shown meanwhile
+    CHECK_EQ(first.dir(), "");
+}
+
+static void testTheProgressLineFitsTheTerminal() {
+    const ProgressCounts counts{1234, 56, 12, 3'400'000'000};
+    const std::string start = "Scanned 1234 files in 56 directories, hashed 12 (3.4 GB, 450.0 MB/s)";
+    CHECK_EQ(progressLine(counts, 450e6, "footage/day3/clips", 120), start + "  footage/day3/clips");
+    // the directory loses its beginning first, then the line its end
+    CHECK_EQ(progressLine(counts, 450e6, "footage/day3/clips", 80), start + "  .../clips");
+    CHECK_EQ(progressLine(counts, 450e6, "footage/day3/clips", 60), start.substr(0, 59));
+
+    CHECK_EQ(progressLine({1, 1, 1, 999}, 0, "", 80), "Scanned 1 file in 1 directory, hashed 1 (999 B)");
+    CHECK_EQ(progressLine({0, 0, 0, 1500}, 2e12, "", 80), "Scanned 0 files in 0 directories, hashed 0 (1.5 kB, 2.0 TB/s)");
+
+    // control characters in a name can't move the cursor, and a cut never
+    // splits a character
+    const std::string zeros = "Scanned 0 files in 0 directories, hashed 0 (0 B)";
+    CHECK_EQ(progressLine({}, 0, "a\nb\x1b[2J\x7f", 80), zeros + "  a?b?[2J?");
+    // a character outside ASCII may take 2 columns, like a CJK one, so it
+    // counts as 2: "été/été/day3" then takes up to 16
+    const std::string accents = "\xc3\xa9t\xc3\xa9/\xc3\xa9t\xc3\xa9/day3";
+    CHECK_EQ(progressLine({}, 0, accents, zeros.size() + 19), zeros + "  " + accents);
+    CHECK_EQ(progressLine({}, 0, accents, zeros.size() + 15), zeros + "  ...t\xc3\xa9/day3");
+    std::string wide;
+    for (int i = 0; i < 20; i++) wide += "\xe7\x95\x8c";
+    CHECK_EQ(progressLine({}, 0, wide, 80), zeros + "  ..." + wide.substr(0, 13 * 3));
+    // bytes that aren't valid UTF-8 become '?' too, one column each
+    CHECK_EQ(progressLine({}, 0, "a" + std::string(40, '\x80'), 80), zeros + "  ..." + std::string(26, '?'));
+    CHECK_EQ(progressLine({}, 0, "\xe7\x95/\xc3", 80), zeros + "  ??" "/?");
+}
+
+static void testTheProgressReporterDrawsOverItsLineAndClearsItAtTheEnd() {
+    ScanProgress progress;
+    progress.enter("footage");
+    std::ostringstream terminal;
+    {
+        ProgressReporter reporter(progress, terminal, 80);
+        reporter.draw();
+    }
+    CHECK_EQ(terminal.str(), "\r\x1b[KScanned 0 files in 1 directory, hashed 0 (0 B)  footage\r\x1b[K");
+
+    // the width is asked for at every draw, as the terminal can be resized
+    std::ostringstream resized;
+    size_t width = 80;
+    {
+        ProgressReporter reporter(progress, resized, [&] { return width; });
+        reporter.draw();
+        width = 20;
+        reporter.draw();
+    }
+    CHECK_EQ(resized.str(), "\r\x1b[KScanned 0 files in 1 directory, hashed 0 (0 B)  footage\r\x1b[KScanned 0 files in \r\x1b[K");
+
+    // a take that's over before the first update draws nothing
+    TempDir work;
+    writeFile(work.path / "tree/a.txt", "hello");
+    std::ostringstream out, quick;
+    CHECK_EQ(snap::run({"--db", (work.path / "snap.xdb").string(), "take", (work.path / "tree").string()}, out, out,
+                       t0, &quick),
+             0);
+    CHECK_EQ(quick.str(), "");
+}
+
 int main() {
     try {
         testSha1MatchesXitdbInChunksOfAnySize();
@@ -832,6 +926,10 @@ int main() {
         testTakeSummarizesChangesSinceThePreviousSnapshotOfTheSameDirectory();
         testTakeReportsWhatItSkipped();
         testTakeAcceptsHashingOptions();
+
+        testScanCountsItsProgress();
+        testTheProgressLineFitsTheTerminal();
+        testTheProgressReporterDrawsOverItsLineAndClearsItAtTheEnd();
     } catch (const std::exception &error) {
         std::cerr << "unexpected exception: " << error.what() << "\n";
         return 1;

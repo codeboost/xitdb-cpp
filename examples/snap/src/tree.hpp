@@ -15,8 +15,10 @@
 #include "sha1.hpp"
 #include "xitdb.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -72,6 +74,49 @@ struct Skipped {
     std::string reason;
 };
 
+struct ProgressCounts {
+    /// Files and directories scanned so far.
+    uint64_t files = 0;
+    uint64_t dirs = 0;
+    /// Files hashed so far, and the bytes read to hash them.
+    uint64_t hashed = 0;
+    uint64_t bytes = 0;
+};
+
+/// What a scan has done so far. The scan updates it as it goes, from
+/// several threads, and it can be read from another one meanwhile, such
+/// as to show progress.
+class ScanProgress {
+public:
+    ProgressCounts counts() const { return {files_, dirs_, hashed_, bytes_}; }
+
+    /// The directory being scanned, relative to the scanned one.
+    std::string dir() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return dir_;
+    }
+
+    /// Counts `dir`, and shows it as the one being scanned.
+    void enter(std::string dir) {
+        dirs_++;
+        show(std::move(dir));
+    }
+    /// Shows `dir` as the one being scanned again, such as when the scan
+    /// comes back from its subdirectories to hash its files.
+    void show(std::string dir) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        dir_ = std::move(dir);
+    }
+    void addFile() { files_++; }
+    void addHashed() { hashed_++; }
+    void addBytes(uint64_t n) { bytes_ += n; }
+
+private:
+    std::atomic<uint64_t> files_{0}, dirs_{0}, hashed_{0}, bytes_{0};
+    mutable std::mutex mutex_;
+    std::string dir_;
+};
+
 struct ScanOptions {
     /// When set, files and directories inside the scanned directory that
     /// can't be read are left out of the tree and added to it. Otherwise
@@ -91,6 +136,9 @@ struct ScanOptions {
 
     /// How many files to hash at the same time, within a directory.
     unsigned jobs = 4;
+
+    /// When set, kept up to date as the scan goes.
+    ScanProgress *progress = nullptr;
 };
 
 /// Describes directory `dir`. With `prev`, the node of `dir` in an earlier

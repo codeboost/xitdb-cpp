@@ -10,6 +10,11 @@
 #include <cstdlib>
 #include <exception>
 
+#if defined(__APPLE__) || defined(__unix__)
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
+
 namespace snap {
 
 const char *const usage =
@@ -124,13 +129,48 @@ std::optional<Snapshot> selectSnapshot(Store &store, const std::optional<std::st
     return std::move(all.back());
 }
 
+/// The width of the terminal on stderr, or 80 when it can't be told.
+size_t terminalWidth() {
+#if defined(__APPLE__) || defined(__unix__)
+    winsize size{};
+    if (ioctl(STDERR_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0) return size.ws_col;
+#endif
+    return 80;
+}
+
+/// Like 999 B, 1.5 kB or 3.4 GB.
+std::string formatBytes(double bytes) {
+    if (bytes < 1000) return std::to_string(static_cast<uint64_t>(bytes)) + " B";
+    const char *const units[] = {"kB", "MB", "GB", "TB", "PB"};
+    size_t unit = 0;
+    bytes /= 1000;
+    while (bytes >= 1000 && unit + 1 < std::size(units)) {
+        bytes /= 1000;
+        unit++;
+    }
+    char buffer[32];
+    std::snprintf(buffer, sizeof buffer, "%.1f %s", bytes, units[unit]);
+    return buffer;
+}
+
 int takeCommand(Store &store, const std::vector<std::string> &params, ScanOptions options, std::optional<int64_t> now,
-                std::ostream &out, std::ostream &err) {
+                std::ostream &out, std::ostream &err, std::ostream *terminal) {
     // what can't be read, such as the directories that macOS protects at
     // the top of a volume, is left out of the snapshot and listed after it
     std::vector<Skipped> skipped;
     options.skipped = &skipped;
+
+    ScanProgress progress;
+    options.progress = &progress;
+    std::optional<ProgressReporter> reporter;
+    if (terminal) {
+        reporter.emplace(progress, *terminal, std::function<size_t()>(terminalWidth));
+        reporter->start(std::chrono::milliseconds(500), std::chrono::milliseconds(250));
+    }
     const uint64_t id = store.take(params.empty() ? "." : params[0], now, options);
+    // clears the line before anything else is printed
+    reporter.reset();
+
     const Snapshot snapshot = *store.snapshot(id);
     out << "Snapshot " << id << " of " << snapshot.root << "\n";
 
@@ -205,7 +245,103 @@ int diffCommand(Store &store, const std::string &from, const std::string &to, st
 
 } // namespace
 
-int run(const std::vector<std::string> &args, std::ostream &out, std::ostream &err, std::optional<int64_t> now) {
+std::string progressLine(const ProgressCounts &counts, double bytesPerSecond, const std::string &dir, size_t width) {
+    std::string line = "Scanned " + plural(counts.files, "file", "files") + " in " +
+                       plural(counts.dirs, "directory", "directories") + ", hashed " + std::to_string(counts.hashed) +
+                       " (" + formatBytes(static_cast<double>(counts.bytes));
+    if (bytesPerSecond > 0) line += ", " + formatBytes(bytesPerSecond) + "/s";
+    line += ")";
+
+    // the last column is left free, as writing there wraps on some terminals
+    const size_t max = width > 0 ? width - 1 : 0;
+    if (line.size() >= max) return line.substr(0, max);
+    const size_t room = max - line.size();
+    if (dir.empty() || room < 6) return line;
+
+    // the directory, one character at a time: UTF-8 sequences stay whole,
+    // so that a cut can't split one, and control characters, which could
+    // move the cursor, become '?', as do bytes that aren't valid UTF-8.
+    // telling how many columns a character takes needs Unicode tables, so
+    // any outside ASCII counts as 2, the most it can take: the line may
+    // come out short, but never wraps.
+    std::vector<std::string> chars;
+    size_t columns = 0;
+    for (size_t i = 0; i < dir.size();) {
+        const auto byte = static_cast<unsigned char>(dir[i]);
+        const size_t len = byte < 0x80 ? 1 : byte >= 0xc2 && byte <= 0xdf ? 2 : byte >= 0xe0 && byte <= 0xef ? 3
+                                                                       : byte >= 0xf0 && byte <= 0xf4 ? 4
+                                                                                                      : 0;
+        bool valid = len > 0 && i + len <= dir.size();
+        for (size_t j = 1; valid && j < len; j++) valid = (static_cast<unsigned char>(dir[i + j]) & 0xc0) == 0x80;
+        if (!valid || byte < 0x20 || byte == 0x7f) {
+            chars.emplace_back("?");
+            i++;
+        } else {
+            chars.push_back(dir.substr(i, len));
+            i += len;
+        }
+        columns += chars.back().size() == 1 ? 1 : 2;
+    }
+    const auto columnsOf = [](const std::string &ch) -> size_t { return ch.size() == 1 ? 1 : 2; };
+
+    line += "  ";
+    if (columns + 2 <= room) {
+        for (const std::string &ch : chars) line += ch;
+        return line;
+    }
+    // as many characters from the end as fit after "..."
+    size_t first = chars.size(), used = 0;
+    while (first > 0 && used + columnsOf(chars[first - 1]) <= room - 5) used += columnsOf(chars[--first]);
+    line += "...";
+    for (size_t i = first; i < chars.size(); i++) line += chars[i];
+    return line;
+}
+
+ProgressReporter::ProgressReporter(const ScanProgress &progress, std::ostream &terminal, std::function<size_t()> width)
+    : progress_(progress), terminal_(terminal), width_(std::move(width)) {}
+
+ProgressReporter::~ProgressReporter() {
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        stopped_ = true;
+    }
+    stopping_.notify_all();
+    if (thread_.joinable()) thread_.join();
+    if (drawn_) terminal_ << "\r\x1b[K" << std::flush;
+}
+
+void ProgressReporter::start(std::chrono::milliseconds delay, std::chrono::milliseconds interval) {
+    thread_ = std::thread([this, delay, interval] {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (stopping_.wait_for(lock, delay, [this] { return stopped_; })) return;
+        while (true) {
+            lock.unlock();
+            draw();
+            lock.lock();
+            if (stopping_.wait_for(lock, interval, [this] { return stopped_; })) return;
+        }
+    });
+}
+
+void ProgressReporter::draw() {
+    const ProgressCounts counts = progress_.counts();
+    const std::string dir = progress_.dir();
+    const std::lock_guard<std::mutex> lock(mutex_);
+    const Clock::time_point now = Clock::now();
+    double speed = 0;
+    if (drawn_) {
+        const double seconds = std::chrono::duration<double>(now - lastTime_).count();
+        if (seconds > 0) speed = static_cast<double>(counts.bytes - lastBytes_) / seconds;
+    }
+    lastBytes_ = counts.bytes;
+    lastTime_ = now;
+    // back to the start of the line, and erase it
+    terminal_ << "\r\x1b[K" << progressLine(counts, speed, dir, width_()) << std::flush;
+    drawn_ = true;
+}
+
+int run(const std::vector<std::string> &args, std::ostream &out, std::ostream &err, std::optional<int64_t> now,
+        std::ostream *progress) {
     const Options options = parseArgs(args);
     std::string command;
     std::vector<std::string> params = options.args;
@@ -231,7 +367,7 @@ int run(const std::vector<std::string> &args, std::ostream &out, std::ostream &e
         // only `take` writes. the other commands don't even lock the file,
         // so they work while a `take` is running elsewhere.
         Store store(db, command == "take" ? Store::Mode::ReadWrite : Store::Mode::ReadOnly);
-        if (command == "take") return takeCommand(store, params, scanOptions, now, out, err);
+        if (command == "take") return takeCommand(store, params, scanOptions, now, out, err, progress);
         if (command == "list") return listCommand(store, out);
         if (command == "ls") return lsCommand(store, params, options.at, out, err);
         return diffCommand(store, params[0], params[1], out, err);
