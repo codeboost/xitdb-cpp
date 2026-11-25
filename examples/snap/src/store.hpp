@@ -47,10 +47,9 @@ public:
     /// Scans directory `dir` and appends a snapshot of it. Returns the new
     /// snapshot's id. Throws std::invalid_argument when `dir` is not a
     /// directory. `now` is the time to record, which defaults to the
-    /// current time. With `skipped`, what can't be read inside `dir` is
-    /// left out of the snapshot and added to it (see scan()).
+    /// current time. `options` says how to scan `dir` (see scan()).
     uint64_t take(const std::filesystem::path &dir, std::optional<int64_t> now = std::nullopt,
-                  std::vector<Skipped> *skipped = nullptr);
+                  const ScanOptions &options = {});
 
     /// All snapshots, oldest first.
     std::vector<Snapshot> snapshots();

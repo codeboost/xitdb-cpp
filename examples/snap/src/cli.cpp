@@ -3,6 +3,7 @@
 #include "store.hpp"
 #include "tree.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -14,8 +15,12 @@ namespace snap {
 const char *const usage =
     "usage: snap [--db FILE] COMMAND [ARGS]\n"
     "\n"
-    "  take [DIR]           snapshot DIR (default: current directory) and\n"
-    "                       summarize what changed since its previous snapshot\n"
+    "  take [--full-hash] [--jobs N] [DIR]\n"
+    "                       snapshot DIR (default: current directory) and\n"
+    "                       summarize what changed since its previous snapshot.\n"
+    "                       Files over 64 MiB get a sampled hash of 64 KiB from\n"
+    "                       every 10 MiB, unless --full-hash. N files (default 4)\n"
+    "                       are hashed at a time.\n"
     "  list                 list snapshots\n"
     "  ls [--at ID] [PATH]  list PATH inside snapshot ID (default: latest, root)\n"
     "  diff ID ID           compare two snapshots\n"
@@ -27,6 +32,8 @@ namespace {
 struct Options {
     std::optional<std::string> db;
     std::optional<std::string> at;
+    bool fullHash = false;
+    std::optional<std::string> jobs;
     std::vector<std::string> args;
 };
 
@@ -38,6 +45,10 @@ Options parseArgs(const std::vector<std::string> &args) {
             options.db = args[++i];
         } else if (args[i] == "--at" && hasValue) {
             options.at = args[++i];
+        } else if (args[i] == "--full-hash") {
+            options.fullHash = true;
+        } else if (args[i] == "--jobs" && hasValue) {
+            options.jobs = args[++i];
         } else {
             options.args.push_back(args[i]);
         }
@@ -113,12 +124,13 @@ std::optional<Snapshot> selectSnapshot(Store &store, const std::optional<std::st
     return std::move(all.back());
 }
 
-int takeCommand(Store &store, const std::vector<std::string> &params, std::optional<int64_t> now, std::ostream &out,
-                std::ostream &err) {
+int takeCommand(Store &store, const std::vector<std::string> &params, ScanOptions options, std::optional<int64_t> now,
+                std::ostream &out, std::ostream &err) {
     // what can't be read, such as the directories that macOS protects at
     // the top of a volume, is left out of the snapshot and listed after it
     std::vector<Skipped> skipped;
-    const uint64_t id = store.take(params.empty() ? "." : params[0], now, &skipped);
+    options.skipped = &skipped;
+    const uint64_t id = store.take(params.empty() ? "." : params[0], now, options);
     const Snapshot snapshot = *store.snapshot(id);
     out << "Snapshot " << id << " of " << snapshot.root << "\n";
 
@@ -203,7 +215,13 @@ int run(const std::vector<std::string> &args, std::ostream &out, std::ostream &e
     }
 
     const bool known = command == "take" || command == "list" || command == "ls" || command == "diff";
-    if (!known || (command == "diff" && params.size() != 2)) {
+    ScanOptions scanOptions;
+    scanOptions.fullHash = options.fullHash;
+    std::optional<uint64_t> jobs;
+    if (options.jobs) jobs = parseId(*options.jobs);
+    if (jobs) scanOptions.jobs = static_cast<unsigned>(std::min<uint64_t>(*jobs, 256));
+    const bool badJobs = options.jobs && (!jobs || *jobs == 0);
+    if (!known || (command == "diff" && params.size() != 2) || badJobs) {
         err << usage << "\n";
         return 2;
     }
@@ -213,7 +231,7 @@ int run(const std::vector<std::string> &args, std::ostream &out, std::ostream &e
         // only `take` writes. the other commands don't even lock the file,
         // so they work while a `take` is running elsewhere.
         Store store(db, command == "take" ? Store::Mode::ReadWrite : Store::Mode::ReadOnly);
-        if (command == "take") return takeCommand(store, params, now, out, err);
+        if (command == "take") return takeCommand(store, params, scanOptions, now, out, err);
         if (command == "list") return listCommand(store, out);
         if (command == "ls") return lsCommand(store, params, options.at, out, err);
         return diffCommand(store, params[0], params[1], out, err);

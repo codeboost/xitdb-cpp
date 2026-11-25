@@ -3,10 +3,14 @@
 #include "fields.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <fstream>
+#include <new>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -30,16 +34,46 @@ std::error_code lastError() {
     return {error != 0 ? error : EIO, std::generic_category()};
 }
 
-std::optional<Digest> hashFile(const fs::path &path, std::error_code &ec) {
+/// Reads exactly `len` bytes at `offset` into `buffer`.
+bool readAt(std::ifstream &in, uint64_t offset, char *buffer, size_t len, std::error_code &ec) {
     errno = 0;
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        ec = lastError();
-        return std::nullopt;
-    }
+    in.seekg(static_cast<std::streamoff>(offset));
+    in.read(buffer, static_cast<std::streamsize>(len));
+    if (in.gcount() == static_cast<std::streamsize>(len)) return true;
+    // a file that got shorter since its size was read is as good as unreadable
+    ec = in.bad() ? lastError() : std::make_error_code(std::errc::io_error);
+    return false;
+}
 
+/// See ScanOptions. Hashing the size too means that two files of different
+/// sizes don't get the same hash just because their samples match.
+std::optional<Digest> hashSamples(std::ifstream &in, uint64_t size, const ScanOptions &options, std::error_code &ec) {
     Sha1 sha1;
-    std::vector<char> buffer(1 << 16);
+    char sizeBytes[8];
+    for (int i = 0; i < 8; i++) sizeBytes[i] = static_cast<char>(size >> (56 - 8 * i));
+    sha1.update(sizeBytes, sizeof sizeBytes);
+
+    std::vector<char> buffer(options.sampleSize);
+    uint64_t last = 0;
+    for (uint64_t offset = 0; offset < size; offset += options.sampleEvery) {
+        const size_t len = static_cast<size_t>(std::min(options.sampleSize, size - offset));
+        if (!readAt(in, offset, buffer.data(), len, ec)) return std::nullopt;
+        sha1.update(buffer.data(), len);
+        last = offset;
+    }
+    // the end of a video file often holds its index, such as an mp4's
+    // moov. the last full block is hashed unless the last sample was it,
+    // including when that sample was cut short by the end of the file.
+    if (size > options.sampleSize && last != size - options.sampleSize) {
+        if (!readAt(in, size - options.sampleSize, buffer.data(), options.sampleSize, ec)) return std::nullopt;
+        sha1.update(buffer.data(), options.sampleSize);
+    }
+    return sha1.finish();
+}
+
+std::optional<Digest> hashAll(std::ifstream &in, std::error_code &ec) {
+    Sha1 sha1;
+    std::vector<char> buffer(1 << 20);
     while (in.read(buffer.data(), static_cast<std::streamsize>(buffer.size())) || in.gcount() > 0) {
         sha1.update(buffer.data(), static_cast<size_t>(in.gcount()));
     }
@@ -50,22 +84,52 @@ std::optional<Digest> hashFile(const fs::path &path, std::error_code &ec) {
     return sha1.finish();
 }
 
-std::optional<Node> scanFile(const fs::directory_entry &file, const OptionalCursor &prev, std::error_code &ec) {
-    const uint64_t size = file.file_size(ec);
-    if (ec) return std::nullopt;
-    const fs::file_time_type time = file.last_write_time(ec);
-    if (ec) return std::nullopt;
-    const int64_t mtime = toMillis(time);
+/// A file whose hash has to be computed.
+struct HashJob {
+    size_t child;
+    fs::path path;
+    FileNode file;
+    std::error_code ec;
 
-    if (prev && isFile(*prev)) {
-        const xitdb::ReadHashMap old(*prev);
-        if (field(old, "size").readUint() == size && field(old, "mtime").readInt() == mtime) {
-            return StoredNode{prev->slot()};
+    /// Never throws, as it runs on worker threads: a failure, even to
+    /// allocate the buffer, makes the file unreadable.
+    void run(const ScanOptions &options) noexcept {
+        try {
+            errno = 0;
+            std::ifstream in(path, std::ios::binary);
+            std::optional<Digest> hash;
+            if (!in) {
+                ec = lastError();
+            } else {
+                hash = file.sampling ? hashSamples(in, file.size, options, ec) : hashAll(in, ec);
+            }
+            if (hash) file.hash = *hash;
+        } catch (const std::bad_alloc &) {
+            ec = std::make_error_code(std::errc::not_enough_memory);
+        } catch (...) {
+            ec = std::make_error_code(std::errc::io_error);
         }
     }
-    const std::optional<Digest> hash = hashFile(file.path(), ec);
-    if (!hash) return std::nullopt;
-    return FileNode{size, mtime, *hash};
+};
+
+/// Runs every job, `jobs` at a time. They are only file reads and hashing,
+/// so they share nothing.
+void runAll(std::vector<HashJob> &work, const ScanOptions &options) {
+    const size_t threads = std::min<size_t>(std::max(options.jobs, 1u), work.size());
+    std::atomic<size_t> next{0};
+    const auto worker = [&] {
+        for (size_t i = next++; i < work.size(); i = next++) work[i].run(options);
+    };
+    std::vector<std::thread> pool;
+    try {
+        pool.reserve(threads);
+        for (size_t i = 1; i < threads; i++) pool.emplace_back(worker);
+    } catch (const std::exception &) {
+        // out of threads (or memory for them): the ones that did start, and
+        // this one, still get through all the jobs
+    }
+    worker();
+    for (std::thread &thread : pool) thread.join();
 }
 
 struct Child {
@@ -94,34 +158,87 @@ std::vector<Child> listDir(const fs::path &dir, std::error_code &ec) {
     return children;
 }
 
-Node scanDir(const fs::path &dir, const std::vector<Child> &children, const OptionalCursor &prev,
-             std::vector<Skipped> *skipped) {
+std::optional<std::string> sampling(const xitdb::ReadHashMap &file) {
+    const auto cursor = file.getCursor(xitdb::sha1("sampling"));
+    if (!cursor) return std::nullopt;
+    return cursor->readBytes();
+}
+
+/// The file's previous node when it can be kept, or else the job that
+/// hashes it.
+std::variant<StoredNode, HashJob> scanFile(size_t index, const fs::directory_entry &entry, const OptionalCursor &prev,
+                                           const ScanOptions &options, std::error_code &ec) {
+    HashJob job{index, entry.path(), {}, {}};
+    job.file.size = entry.file_size(ec);
+    if (ec) return job;
+    const fs::file_time_type time = entry.last_write_time(ec);
+    if (ec) return job;
+    job.file.mtime = toMillis(time);
+    if (!options.fullHash && options.sampleEvery > 0 && options.sampleSize > 0 && job.file.size > options.sampleAbove) {
+        job.file.sampling = std::to_string(options.sampleSize) + "/" + std::to_string(options.sampleEvery);
+    }
+
+    if (prev && isFile(*prev)) {
+        const xitdb::ReadHashMap old(*prev);
+        // a full hash is as good as any, but a sampled one only as good as
+        // the same sampling
+        const std::optional<std::string> oldSampling = sampling(old);
+        if (field(old, "size").readUint() == job.file.size && field(old, "mtime").readInt() == job.file.mtime &&
+            (!oldSampling || oldSampling == job.file.sampling)) {
+            return StoredNode{prev->slot()};
+        }
+    }
+    return job;
+}
+
+Node scanDir(const std::vector<Child> &children, const OptionalCursor &prev, const ScanOptions &options) {
     std::optional<xitdb::ReadSortedMap> prevEntries;
     if (prev && isDir(*prev)) prevEntries.emplace(*prev);
 
+    // subdirectories are scanned right away. the files that need hashing
+    // are collected and hashed together, in parallel.
+    std::vector<std::optional<Node>> scanned(children.size());
+    std::vector<std::error_code> errors(children.size());
+    std::vector<HashJob> work;
+    for (size_t i = 0; i < children.size(); i++) {
+        const Child &child = children[i];
+        const OptionalCursor prevChild = prevEntries ? prevEntries->getCursor(child.name) : std::nullopt;
+        if (child.isDir) {
+            const std::vector<Child> grandchildren = listDir(child.entry.path(), errors[i]);
+            if (!errors[i]) scanned[i] = scanDir(grandchildren, prevChild, options);
+        } else {
+            auto result = scanFile(i, child.entry, prevChild, options, errors[i]);
+            if (errors[i]) continue;
+            if (auto *stored = std::get_if<StoredNode>(&result)) {
+                scanned[i] = *stored;
+            } else {
+                work.push_back(std::move(std::get<HashJob>(result)));
+            }
+        }
+    }
+    runAll(work, options);
+    for (HashJob &job : work) {
+        if (job.ec) {
+            errors[job.child] = job.ec;
+        } else {
+            scanned[job.child] = std::move(job.file);
+        }
+    }
+
     DirNode node;
     if (prevEntries) node.base = prevEntries->slot();
-
     std::vector<std::string> names;
-    for (const Child &child : children) {
-        const OptionalCursor prevChild = prevEntries ? prevEntries->getCursor(child.name) : std::nullopt;
-        std::error_code ec;
-        std::optional<Node> scanned;
-        if (child.isDir) {
-            const std::vector<Child> grandchildren = listDir(child.entry.path(), ec);
-            if (!ec) scanned = scanDir(child.entry.path(), grandchildren, prevChild, skipped);
-        } else {
-            scanned = scanFile(child.entry, prevChild, ec);
-        }
-        if (ec) {
-            if (!skipped) throw fs::filesystem_error("Cannot read", child.entry.path(), ec);
+    for (size_t i = 0; i < children.size(); i++) {
+        if (errors[i]) {
+            const fs::path &path = children[i].entry.path();
+            if (!options.skipped) throw fs::filesystem_error("Cannot read", path, errors[i]);
             // left out of `names`, so a previous version is removed below
-            skipped->push_back({child.entry.path(), ec.message()});
+            options.skipped->push_back({path, errors[i].message()});
             continue;
         }
         // an unchanged child is already in the base
-        if (!std::holds_alternative<StoredNode>(*scanned)) node.puts.push_back({child.name, std::move(*scanned)});
-        names.push_back(child.name);
+        if (!std::holds_alternative<StoredNode>(*scanned[i])) node.puts.push_back({children[i].name, std::move(*scanned[i])});
+        names.push_back(children[i].name);
     }
 
     if (prevEntries) {
@@ -137,11 +254,11 @@ Node scanDir(const fs::path &dir, const std::vector<Child> &children, const Opti
 
 } // namespace
 
-Node scan(const fs::path &dir, const OptionalCursor &prev, std::vector<Skipped> *skipped) {
+Node scan(const fs::path &dir, const OptionalCursor &prev, const ScanOptions &options) {
     std::error_code ec;
     const std::vector<Child> children = listDir(dir, ec);
     if (ec) throw fs::filesystem_error("Cannot read", dir, ec);
-    return scanDir(dir, children, prev, skipped);
+    return scanDir(children, prev, options);
 }
 
 void write(xitdb::WriteCursor cursor, const Node &node) {
@@ -159,6 +276,7 @@ void write(xitdb::WriteCursor cursor, const Node &node) {
         put(map, "size", xitdb::Uint{file->size});
         put(map, "mtime", xitdb::Int{file->mtime});
         put(map, "hash", std::string_view(reinterpret_cast<const char *>(file->hash.data()), file->hash.size()));
+        if (file->sampling) put(map, "sampling", *file->sampling);
         return;
     }
 
@@ -183,6 +301,7 @@ FileNode readFile(const xitdb::ReadCursor &node) {
     const std::string hash = field(map, "hash").readBytes(file.hash.size());
     if (hash.size() != file.hash.size()) throw std::runtime_error("Not a snap database: bad hash");
     std::copy(hash.begin(), hash.end(), file.hash.begin());
+    file.sampling = sampling(map);
     return file;
 }
 
@@ -265,7 +384,11 @@ void walk(const xitdb::ReadCursor &a, const xitdb::ReadCursor &b, const std::str
             }
         }
     } else if (isFile(a) && isFile(b)) {
-        if (readFile(a).hash != readFile(b).hash) result.changes.push_back({ChangeKind::Modified, path});
+        const FileNode fa = readFile(a), fb = readFile(b);
+        // hashes made differently can't be compared, which leaves size
+        // and mtime, as when a scan decides whether to read a file again
+        const bool same = fa.sampling == fb.sampling ? fa.hash == fb.hash : fa.size == fb.size && fa.mtime == fb.mtime;
+        if (!same) result.changes.push_back({ChangeKind::Modified, path});
     } else {
         result.changes.push_back({ChangeKind::Modified, path});
     }

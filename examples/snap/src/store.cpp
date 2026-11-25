@@ -61,7 +61,7 @@ std::optional<xitdb::ReadArrayList> Store::list() {
     return xitdb::ReadArrayList(field(moment, "snapshots"));
 }
 
-uint64_t Store::take(const fs::path &dir, std::optional<int64_t> now, std::vector<Skipped> *skipped) {
+uint64_t Store::take(const fs::path &dir, std::optional<int64_t> now, const ScanOptions &options) {
     if (mode_ == Mode::ReadOnly) throw std::logic_error("The store is read-only");
     if (!fs::is_directory(dir)) throw std::invalid_argument("Not a directory: " + dir.string());
     const std::string root = fs::canonical(dir).string();
@@ -72,7 +72,7 @@ uint64_t Store::take(const fs::path &dir, std::optional<int64_t> now, std::vecto
     if (const auto all = list()) {
         if (const auto previous = latestForRoot(*all, root, all->count())) previousTree = previous->tree;
     }
-    const Node tree = scan(root, previousTree, skipped);
+    const Node tree = scan(root, previousTree, options);
 
     uint64_t id = 0;
     const xitdb::WriteArrayList history(db_->rootCursor());

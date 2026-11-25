@@ -199,8 +199,10 @@ static void testScanSkipsAndReportsWhatItCannotRead() {
     const Unreadable secretFile(dir.path / "secret.txt");
 
     std::vector<Skipped> skipped;
+    ScanOptions options;
+    options.skipped = &skipped;
     Trees trees;
-    const xitdb::ReadCursor tree = trees.store(scan(dir.path, std::nullopt, &skipped));
+    const xitdb::ReadCursor tree = trees.store(scan(dir.path, std::nullopt, options));
 
     CHECK_EQ(names(tree), "a.txt ");
     CHECK_EQ(describe(skipped), (dir.path / "locked").string() + ": Permission denied\n" +
@@ -261,6 +263,158 @@ static void testScanTrustsSizeAndMtimeOfAPreviouslySeenFile() {
     writeFile(dir.path / "a.txt", "HELLO", 1700000000000);
     const xitdb::ReadCursor next = trees.store(scan(dir.path, prev));
     CHECK_EQ(hashAt(next, "a.txt"), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
+}
+
+// sampled hashes
+
+/// Samples files over 100 bytes: 10 bytes from every 100.
+static ScanOptions sampling(bool fullHash = false) {
+    ScanOptions options;
+    options.sampleAbove = 100;
+    options.sampleEvery = 100;
+    options.sampleSize = 10;
+    options.fullHash = fullHash;
+    return options;
+}
+
+static std::string letters(size_t n) {
+    std::string result;
+    for (size_t i = 0; i < n; i++) result += static_cast<char>('a' + i % 26);
+    return result;
+}
+
+static std::string sha1Hex(std::string_view data) {
+    Sha1 sha1;
+    sha1.update(data.data(), data.size());
+    return hex(sha1.finish());
+}
+
+static void testScanSamplesFilesAboveTheThreshold() {
+    TempDir dir;
+    const std::string big = letters(450);
+    writeFile(dir.path / "big.bin", big, 1700000000000);
+    writeFile(dir.path / "small.bin", letters(100), 1700000000000);
+
+    Trees trees;
+    const xitdb::ReadCursor tree = trees.store(scan(dir.path, std::nullopt, sampling()));
+
+    // the size as 8 big-endian bytes, then 10 bytes from every 100, then
+    // the last 10
+    Sha1 expected;
+    const char size[8] = {0, 0, 0, 0, 0, 0, 1, static_cast<char>(450 - 256)};
+    expected.update(size, sizeof size);
+    for (const size_t offset : {0, 100, 200, 300, 400, 440}) expected.update(big.data() + offset, 10);
+    const FileNode file = readFile(*nodeAt(tree, "big.bin"));
+    CHECK_EQ(hex(file.hash), hex(expected.finish()));
+    CHECK_EQ(file.sampling.value_or("none"), "10/100");
+
+    // up to the threshold, every byte is hashed
+    CHECK(!readFile(*nodeAt(tree, "small.bin")).sampling);
+    CHECK_EQ(hashAt(tree, "small.bin"), sha1Hex(letters(100)));
+}
+
+// the trade-off: a change between the samples goes unnoticed
+static void testASampledHashChangesWithTheSampledBytesOnly() {
+    TempDir dir;
+    Trees trees;
+    const auto hashWith = [&](size_t changedByte) {
+        std::string big = letters(450);
+        if (changedByte < big.size()) big[changedByte] = '#';
+        writeFile(dir.path / "big.bin", big, 1700000000000);
+        return hashAt(trees.store(scan(dir.path, std::nullopt, sampling())), "big.bin");
+    };
+    const std::string unchanged = hashWith(SIZE_MAX);
+    CHECK_EQ(hashWith(150), unchanged);
+    CHECK(hashWith(205) != unchanged);
+    CHECK(hashWith(445) != unchanged);
+}
+
+// a file that ends just after a sample still gets its whole last block
+// hashed: 405 bytes are sampled at 0, 100, 200, 300, 400 (5 bytes) and 395
+static void testASampledHashCoversTheWholeLastBlock() {
+    TempDir dir;
+    Trees trees;
+    const auto hashWith = [&](size_t changedByte) {
+        std::string big = letters(405);
+        if (changedByte < big.size()) big[changedByte] = '#';
+        writeFile(dir.path / "big.bin", big, 1700000000000);
+        return hashAt(trees.store(scan(dir.path, std::nullopt, sampling())), "big.bin");
+    };
+    const std::string unchanged = hashWith(SIZE_MAX);
+    CHECK(hashWith(397) != unchanged);
+    CHECK(hashWith(402) != unchanged);
+    CHECK_EQ(hashWith(390), unchanged);
+}
+
+static void testAFullHashScanHashesEveryByteOfLargeFiles() {
+    TempDir dir;
+    writeFile(dir.path / "big.bin", letters(450), 1700000000000);
+
+    Trees trees;
+    const xitdb::ReadCursor tree = trees.store(scan(dir.path, std::nullopt, sampling(true)));
+    CHECK(!readFile(*nodeAt(tree, "big.bin")).sampling);
+    CHECK_EQ(hashAt(tree, "big.bin"), sha1Hex(letters(450)));
+}
+
+// unchanged size and mtime aren't enough to keep a sampled hash when a
+// full one is asked for. a full one is kept either way.
+static void testAFullHashScanReplacesSampledHashes() {
+    TempDir dir;
+    writeFile(dir.path / "big.bin", letters(450), 1700000000000);
+
+    Trees trees;
+    const xitdb::ReadCursor sampled = trees.store(scan(dir.path, std::nullopt, sampling()));
+    const Node full = scan(dir.path, sampled, sampling(true));
+    CHECK(!std::holds_alternative<StoredNode>(full));
+    const xitdb::ReadCursor next = trees.store(full);
+    CHECK_EQ(hashAt(next, "big.bin"), sha1Hex(letters(450)));
+
+    CHECK(std::holds_alternative<StoredNode>(scan(dir.path, next, sampling())));
+}
+
+// a sampled hash and a full hash of the same file differ, so diff only
+// compares hashes of the same kind, and otherwise size and mtime
+static void testDiffComparesSampledAndFullHashesBySizeAndMtime() {
+    TempDir dir;
+    writeFile(dir.path / "big.bin", letters(450), 1700000000000);
+
+    Trees trees;
+    const xitdb::ReadCursor sampled = trees.store(scan(dir.path, std::nullopt, sampling()));
+    const xitdb::ReadCursor full = trees.store(scan(dir.path, sampled, sampling(true)));
+    CHECK_EQ(describe(diff(sampled, full).changes), "");
+
+    writeFile(dir.path / "big.bin", letters(450), 1700000001000);
+    const xitdb::ReadCursor touched = trees.store(scan(dir.path, full, sampling()));
+    CHECK_EQ(describe(diff(full, touched).changes), "M big.bin\n");
+}
+
+static void testScanGivesTheSameTreeWithAnyNumberOfJobs() {
+    TempDir dir;
+    for (int i = 0; i < 12; i++) {
+        const std::string name = "f" + std::to_string(i);
+        writeFile(dir.path / name, letters(static_cast<size_t>(i) * 40), 1700000000000);
+        writeFile(dir.path / "sub" / name, letters(static_cast<size_t>(i) * 7), 1700000000000);
+    }
+    writeFile(dir.path / "sub/secret", "s");
+    const Unreadable secret(dir.path / "sub/secret");
+
+    Trees trees;
+    const auto scanWith = [&](unsigned jobs, std::vector<Skipped> &skipped) {
+        ScanOptions options = sampling();
+        options.jobs = jobs;
+        options.skipped = &skipped;
+        return trees.store(scan(dir.path, std::nullopt, options));
+    };
+    std::vector<Skipped> skippedOne;
+    const xitdb::ReadCursor one = scanWith(1, skippedOne);
+    for (const unsigned jobs : {2u, 5u, 32u}) {
+        std::vector<Skipped> skipped;
+        const xitdb::ReadCursor many = scanWith(jobs, skipped);
+        CHECK_EQ(describe(diff(one, many).changes), "");
+        CHECK_EQ(describe(skipped), describe(skippedOne));
+    }
+    CHECK_EQ(names(one), "f0 f1 f10 f11 f2 f3 f4 f5 f6 f7 f8 f9 sub/ ");
+    CHECK_EQ(describe(skippedOne), (dir.path / "sub/secret").string() + ": Permission denied\n");
 }
 
 static void testScanFollowsEntriesThatAreRemovedOrChangeType() {
@@ -631,6 +785,17 @@ static void testTakeReportsWhatItSkipped() {
     CHECK_RUN(run({"--db", db, "ls"}), 0, run({"--db", db, "ls", "a.txt"}).output);
 }
 
+static void testTakeAcceptsHashingOptions() {
+    TempDir work;
+    const std::string treeDir = (work.path / "tree").string();
+    const std::string db = (work.path / "snap.xdb").string();
+    writeFile(work.path / "tree/a.txt", "hello");
+
+    CHECK_RUN(run({"--db", db, "take", "--full-hash", "--jobs", "3", treeDir}, t0), 0, "Snapshot 0 of " + treeDir + "\n");
+    CHECK_EQ(run({"--db", db, "take", "--jobs", "0", treeDir}, t0).code, 2);
+    CHECK_EQ(run({"--db", db, "take", "--jobs", "x", treeDir}, t0).code, 2);
+}
+
 int main() {
     try {
         testSha1MatchesXitdbInChunksOfAnySize();
@@ -641,6 +806,13 @@ int main() {
         testScanKeepsThePreviousNodeForDirectoriesWithoutChanges();
         testScanTrustsSizeAndMtimeOfAPreviouslySeenFile();
         testScanFollowsEntriesThatAreRemovedOrChangeType();
+        testScanSamplesFilesAboveTheThreshold();
+        testASampledHashChangesWithTheSampledBytesOnly();
+        testASampledHashCoversTheWholeLastBlock();
+        testAFullHashScanHashesEveryByteOfLargeFiles();
+        testAFullHashScanReplacesSampledHashes();
+        testDiffComparesSampledAndFullHashesBySizeAndMtime();
+        testScanGivesTheSameTreeWithAnyNumberOfJobs();
         testDiffReportsAddedRemovedAndModifiedPathsInOrder();
         testNodeAtResolvesASlashSeparatedPath();
 
@@ -659,6 +831,7 @@ int main() {
         testADatabaseWrittenByAnotherProgramIsRefusedAndLeftAlone();
         testTakeSummarizesChangesSinceThePreviousSnapshotOfTheSameDirectory();
         testTakeReportsWhatItSkipped();
+        testTakeAcceptsHashingOptions();
     } catch (const std::exception &error) {
         std::cerr << "unexpected exception: " << error.what() << "\n";
         return 1;

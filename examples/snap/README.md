@@ -39,8 +39,12 @@ and each refuses the other's file.)
 ```
 snap [--db FILE] COMMAND [ARGS]
 
-  take [DIR]           snapshot DIR (default: current directory) and
-                       summarize what changed since its previous snapshot
+  take [--full-hash] [--jobs N] [DIR]
+                       snapshot DIR (default: current directory) and
+                       summarize what changed since its previous snapshot.
+                       Files over 64 MiB get a sampled hash of 64 KiB from
+                       every 10 MiB, unless --full-hash. N files (default 4)
+                       are hashed at a time.
   list                 list snapshots
   ls [--at ID] [PATH]  list PATH inside snapshot ID (default: latest, root)
   diff ID ID           compare two snapshots
@@ -96,6 +100,27 @@ It scales the way you'd hope. A first snapshot of 2,000 files (460 MB) takes 1.4
 nearly all of it hashing, and makes a 1.1 MB database. The next one takes 70 milliseconds
 and 632 bytes, and the diff between them 2 milliseconds.
 
+### Large files
+
+Hashing every byte of a drive full of video means reading all of it, so by default a file
+over 64 MiB gets a sampled hash instead: SHA-1 over its size, 64 KiB from every 10 MiB, and
+its last 64 KiB, where formats like mp4 keep their index. That reads about 0.6% of the file.
+A re-encode, trim or re-export almost always changes the size or a sampled block, but an
+in-place change between the samples goes unnoticed, and so does corruption there. When
+that matters, `take --full-hash` hashes every byte. It also replaces the sampled hashes
+that earlier snapshots recorded, even of files whose size and mtime didn't change, and later
+sampled snapshots keep those full hashes.
+
+Each file records whether its hash is sampled. `diff` only compares hashes of the same kind;
+between a sampled and a full one, it compares size and mtime instead.
+
+Files are hashed 4 at a time (`--jobs N`), which keeps an SSD busy. On a spinning disk, parallel
+reads of large files compete for the head, so `--jobs 1` can be faster there.
+
+On 3 GiB of files already in the page cache, a Debug build takes 0.6 seconds with
+`--full-hash` (1.5 with `--jobs 1`) and 0.02 seconds sampled. From a drive, a full hash goes at
+the drive's speed.
+
 ## How it works
 
 The top level of the database is xitdb's usual history, an `ArrayList` with one item per
@@ -114,7 +139,8 @@ A tree node is one of two collections, and the tag of its slot says which:
 
 ```
 directory   SortedMap   name -> node
-file        HashMap     "size" -> uint, "mtime" -> int, "hash" -> 20 bytes of sha1
+file        HashMap     "size" -> uint, "mtime" -> int, "hash" -> 20 bytes of sha1,
+                        "sampling" -> "65536/10485760" for a sampled hash only
 ```
 
 A `SortedMap` keeps its keys in order, so `ls` prints names as it iterates, and `diff` pairs
@@ -127,7 +153,9 @@ The three source files map onto the three properties above:
   returns a tree in memory that describes only what has to be written: whatever didn't
   change is represented by the slot where the previous snapshot stored it. A file whose
   size and mtime are unchanged becomes such a `StoredNode` without being read again (like
-  git's index), and so does a directory whose every child did.
+  git's index), unless it has a sampled hash and a full one is wanted, and so does a
+  directory whose every child did. The files of a directory that do need hashing are
+  hashed in parallel.
 
   [`write`](src/tree.cpp) then stores that tree, and this is the whole trick behind the 722
   bytes: writing a slot stores a pointer, not a copy. A directory with changes inside it is
@@ -146,6 +174,9 @@ The three source files map onto the three properties above:
 
 [`cli.cpp`](src/cli.cpp) is the command line, and [`sha1.hpp`](src/sha1.hpp) a streaming
 SHA-1 for hashing files in constant memory (`xitdb::sha1` wants its whole input at once).
+On Apple platforms it is CommonCrypto's `CC_SHA1`, which uses the CPU's SHA-1 instructions:
+about 3 GB/s on an M4 Pro, against 470 MB/s for the portable version in a release build and
+33 MB/s in a debug one.
 
 xitdb only needs C++17. snap is built as C++20 for two things in `<chrono>`: converting a
 file's mtime to system time exactly (`file_clock::to_sys`), and the calendar types that
@@ -156,6 +187,7 @@ format it.
 - Symbolic links and special files (sockets, devices…) are skipped.
 - A file edited in place with the same size and mtime keeps its old hash, the same trade-off
   git's index makes.
+- A sampled hash (see [Large files](#large-files)) misses changes between its samples.
 - A file or directory that can't be read, such as the `.Spotlight-V100` directory that macOS
   keeps at the top of a volume, is left out of the snapshot, and `take` lists it on stderr as
   `Skipped PATH: REASON`. If an earlier snapshot had it, the new one records it as removed.

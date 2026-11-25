@@ -4,9 +4,11 @@
 // the tag of its slot:
 //
 //   directory   SortedMap   name -> node
-//   file        HashMap     "size"  -> uint
-//                           "mtime" -> int, milliseconds since the epoch
-//                           "hash"  -> the 20 bytes of the content's sha1
+//   file        HashMap     "size"     -> uint
+//                           "mtime"    -> int, milliseconds since the epoch
+//                           "hash"     -> the 20 bytes of the content's sha1
+//                           "sampling" -> only for a sampled hash (see
+//                                         ScanOptions), such as "65536/10485760"
 #ifndef SNAP_TREE_HPP
 #define SNAP_TREE_HPP
 
@@ -38,6 +40,9 @@ struct FileNode {
     uint64_t size;
     int64_t mtime;
     Digest hash;
+    /// For a sampled hash, how it was sampled: "SIZE/EVERY", in bytes.
+    /// Hashes are only comparable when this is the same.
+    std::optional<std::string> sampling;
 };
 
 /// A directory that is new, or that has changes somewhere inside it.
@@ -67,16 +72,36 @@ struct Skipped {
     std::string reason;
 };
 
+struct ScanOptions {
+    /// When set, files and directories inside the scanned directory that
+    /// can't be read are left out of the tree and added to it. Otherwise
+    /// they throw a std::filesystem::filesystem_error.
+    std::vector<Skipped> *skipped = nullptr;
+
+    /// Files over `sampleAbove` bytes get a sampled hash, which reads
+    /// `sampleSize` bytes from every `sampleEvery`, and the last
+    /// `sampleSize`. A large video then costs a fraction of a percent of
+    /// its size to hash, but a change that falls between the samples and
+    /// keeps the size goes unnoticed, as does corruption there.
+    uint64_t sampleAbove = 64 << 20;
+    uint64_t sampleEvery = 10 << 20;
+    uint64_t sampleSize = 64 << 10;
+    /// Hash every byte of every file instead.
+    bool fullHash = false;
+
+    /// How many files to hash at the same time, within a directory.
+    unsigned jobs = 4;
+};
+
 /// Describes directory `dir`. With `prev`, the node of `dir` in an earlier
 /// snapshot, files whose size and mtime are unchanged are not read again
 /// (like git's index), and every subtree without changes comes back as a
-/// StoredNode.
+/// StoredNode. A file keeps a sampled hash that way only if it would be
+/// sampled the same way again.
 ///
-/// With `skipped`, files and directories inside `dir` that can't be read
-/// are left out of the tree and added to it. Without it, they throw a
-/// std::filesystem::filesystem_error, as does `dir` itself being unreadable.
+/// `dir` itself being unreadable throws a std::filesystem::filesystem_error.
 Node scan(const std::filesystem::path &dir, const std::optional<xitdb::ReadCursor> &prev = std::nullopt,
-          std::vector<Skipped> *skipped = nullptr);
+          const ScanOptions &options = {});
 
 /// Stores `node` at `cursor`, within the database that it was scanned
 /// against. A StoredNode is written as a pointer to the subtree it refers
