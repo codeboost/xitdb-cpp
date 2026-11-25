@@ -621,6 +621,30 @@ extern "C" inline int xitdbcpp_run_callback(xitdb_cursor *raw, void *userdata) n
 
 namespace detail {
 
+/// Follows `parts` and then calls `fn(WriteCursor &)` with a cursor to
+/// where they lead, before the write completes. An exception thrown by
+/// `fn` aborts the write and is rethrown from here.
+template <class Fn>
+void writePathContext(const WriteCursor &cursor, std::initializer_list<path::Part> parts, Fn &&fn) {
+    using FnT = std::remove_reference_t<Fn>;
+    CallbackState state{
+        const_cast<void *>(static_cast<const void *>(&fn)),
+        [](void *f, WriteCursor &c) { (*static_cast<FnT *>(f))(c); },
+        nullptr,
+    };
+    std::array<path::Part, XITDB_MAX_PATH_PARTS> all{};
+    if (parts.size() >= all.size()) fail("PathTooLong");
+    size_t len = 0;
+    for (const path::Part &part : parts) all[len++] = part;
+    all[len++] = path::ctx(xitdbcpp_run_callback, &state);
+    try {
+        cursor.writePath(all.data(), len);
+    } catch (const Error &) {
+        if (state.error) std::rethrow_exception(state.error);
+        throw;
+    }
+}
+
 /// What every collection has in common: a cursor pointing at it.
 template <class CursorT>
 class Collection {
@@ -910,18 +934,7 @@ public:
     /// committed and the exception is rethrown from here.
     template <class Fn>
     void appendContext(const Data &data, Fn &&fn) const {
-        using FnT = std::remove_reference_t<Fn>;
-        detail::CallbackState state{
-            const_cast<void *>(static_cast<const void *>(&fn)),
-            [](void *f, WriteCursor &cursor) { (*static_cast<FnT *>(f))(cursor); },
-            nullptr,
-        };
-        try {
-            cursor_.writePath({path::arrayListAppend(), path::write(data), path::ctx(xitdbcpp_run_callback, &state)});
-        } catch (const Error &) {
-            if (state.error) std::rethrow_exception(state.error);
-            throw;
-        }
+        detail::writePathContext(cursor_, {path::arrayListAppend(), path::write(data)}, std::forward<Fn>(fn));
     }
 
     /// Keeps only the first `size` items.
@@ -1050,6 +1063,17 @@ public:
         xitdb_cursor raw;
         xitdb_root_cursor(db_, &raw);
         return WriteCursor(raw);
+    }
+
+    /// Calls `fn(WriteCursor &)` with a cursor to the root, in a single
+    /// transaction. Use it to group writes to a root that isn't a history
+    /// list, such as a hash map, where each write would otherwise be a
+    /// transaction of its own. If `fn` throws, nothing is committed and the
+    /// exception is rethrown from here. (For a history list, use
+    /// WriteArrayList::appendContext.)
+    template <class Fn>
+    void runContext(Fn &&fn) {
+        detail::writePathContext(rootCursor(), {}, std::forward<Fn>(fn));
     }
 
     /// Makes everything written so far in this transaction immutable, so

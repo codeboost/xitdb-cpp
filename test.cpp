@@ -483,11 +483,50 @@ static void testRootCursor() {
     CHECK(history.readOnly().slot() == db.rootCursor().slot());
 }
 
+// a transaction on a root that isn't a history list
+static void testRunContext() {
+    Database db = Database::openMemory();
+    const WriteHashMap map(db.rootCursor());
+    map.put(sha1("a"), Uint{0});
+
+    const auto batch = [](bool fail) {
+        return [fail](WriteCursor &cursor) {
+            const WriteHashMap root(cursor);
+            root.put(sha1("a"), Uint{1});
+            root.put(sha1("b"), Uint{2});
+            if (fail) throw std::logic_error("nope");
+        };
+    };
+
+    // a failed transaction leaves nothing behind
+    const std::string before(db.memoryBytes());
+    bool caught = false;
+    try {
+        db.runContext(batch(true));
+    } catch (const std::logic_error &) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(map.getCursor(sha1("a"))->readUint() == 0);
+    CHECK(!map.getCursor(sha1("b")));
+    CHECK(db.memoryBytes() == before);
+
+    // a successful one commits everything at once
+    db.runContext(batch(false));
+    CHECK(map.getCursor(sha1("a"))->readUint() == 1);
+    CHECK(map.getCursor(sha1("b"))->readUint() == 2);
+
+    // writes to the root from inside it would commit early
+    CHECK_ERROR(db.runContext([&](WriteCursor &) { map.put(sha1("c"), Uint{3}); }), "NestedTopLevelWrite");
+    CHECK(!map.getCursor(sha1("c")));
+}
+
 int main() {
     try {
         testFiles("test.db", "test-compact.db");
         testMemory();
         testRootCursor();
+        testRunContext();
     } catch (const std::exception &err) {
         std::cerr << "unexpected exception: " << err.what() << "\n";
         return 1;

@@ -99,6 +99,7 @@ documentation. The translation is mechanical:
 | `hashInt("foo")` | `xitdb::sha1("foo")` |
 | `(try map.getCursor(h)).?` | `*map.getCursor(h)` (it's a `std::optional`) |
 | `try list.appendContext(data, Ctx{})` | `list.appendContext(data, [&](xitdb::WriteCursor &c) { ... })` |
+| `try db.runContext(Ctx{})` | `db.runContext([&](xitdb::WriteCursor &c) { ... })` |
 | `try cursor.freeze()` | `cursor.freeze()` |
 | `try cursor.db.freeze()` | `db.freeze()` |
 | `while (try iter.next()) \|c\|` | `for (const xitdb::ReadCursor &c : list.iterator())` |
@@ -121,8 +122,8 @@ and `SortedSet`.
   pass strings straight to `put`/`append`/`write` rather than storing a `Data` for later.
 * **Cursors and collections are cheap values** that refer to their `Database` and must not
   outlive it.
-* **Exceptions thrown inside `appendContext` abort the transaction** and are rethrown to the
-  caller. (They're carried across the Zig frames in between rather than unwound through them.)
+* **Exceptions thrown inside `appendContext` or `runContext` abort the transaction** and are
+  rethrown to the caller. (They're carried across the Zig frames in between rather than unwound through them.)
 * **Threads:** a `Database` isn't thread safe, but reads never block writes. Give each reader
   thread its own instance, opened with `FileOptions::readOnly`. Writes must come from one
   place at a time, so a writable `Database` holds an exclusive file lock while it's open.
