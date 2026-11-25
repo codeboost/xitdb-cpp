@@ -91,6 +91,7 @@ enum class Tag : uint8_t {
     CountedHashSet = XITDB_TAG_COUNTED_HASH_SET,
     SortedMap = XITDB_TAG_SORTED_MAP,
     SortedSet = XITDB_TAG_SORTED_SET,
+    SortedKvPair = XITDB_TAG_SORTED_KV_PAIR,
 };
 
 /// A tagged 64-bit value: either a number stored inline, or the offset of
@@ -330,8 +331,9 @@ private:
     xitdb_reader *reader_;
 };
 
-/// Walks the items of a collection. Maps and sets yield kv_pair cursors,
-/// which readKeyValuePair() splits into a key and a value.
+/// Walks the items of a collection. Maps and sets yield their entries,
+/// which readKeyValuePair() splits into a key and a value. (A sorted set's
+/// entries are its keys, so they can also be read directly.)
 class Iterator {
 public:
     Iterator(Iterator &&other) noexcept : iter_(std::exchange(other.iter_, nullptr)) {}

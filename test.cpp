@@ -225,12 +225,19 @@ static void testSortedCollections(Database &db) {
     CHECK(map.rank("carol") == 2);
     CHECK(map.rank("zed") == 5);
 
+    // sorted map entries have no hash
+    const auto entry = map.cursor().readPath({path::sortedMapGetKvPair("dan")});
+    CHECK(entry && entry->tag() == Tag::SortedKvPair);
+    CHECK(map.getKeyValuePair("dan")->hash == Hash{});
+
     const ReadSortedSet set(*moment.getCursor(sha1("sorted-set")));
     CHECK(set.count() == 3);
     CHECK(set.contains("a"));
     CHECK(!set.contains("d"));
     CHECK(set.rank("c") == 2);
     CHECK((readAllKeys(set.iterator()) == Strings{"a", "b", "c"}));
+    // a sorted set's entries are its keys
+    CHECK((readAll(set.iterator()) == Strings{"a", "b", "c"}));
 }
 
 // the "Cloning and Undoing" section of xitdb's README

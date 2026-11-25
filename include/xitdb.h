@@ -54,7 +54,8 @@ typedef enum {
     XITDB_TAG_COUNTED_HASH_MAP,
     XITDB_TAG_COUNTED_HASH_SET,
     XITDB_TAG_SORTED_MAP,
-    XITDB_TAG_SORTED_SET
+    XITDB_TAG_SORTED_SET,
+    XITDB_TAG_SORTED_KV_PAIR /* an entry of a sorted map. it has no hash. */
 } xitdb_tag;
 
 /*
