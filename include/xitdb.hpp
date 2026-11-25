@@ -367,25 +367,29 @@ public:
     explicit ReadCursor(const xitdb_cursor &raw) : raw_(raw) {}
 
     const xitdb_cursor &raw() const { return raw_; }
-    Slot slot() const { return Slot(raw_.slot); }
-    Tag tag() const { return static_cast<Tag>(raw_.slot.tag); }
 
-    uint64_t readUint() const {
-        expect(Tag::Uint);
-        return raw_.slot.value;
+    /// The slot the cursor points at. For a root cursor, this is the root
+    /// of the latest commit, not of the one the cursor was made from.
+    Slot slot() const {
+        xitdb_slot raw;
+        detail::check(xitdb_cursor_slot(&raw_, &raw));
+        return Slot(raw);
     }
+    Tag tag() const { return slot().tag; }
+
+    uint64_t readUint() const { return expect(Tag::Uint).value; }
 
     int64_t readInt() const {
-        expect(Tag::Int);
+        const uint64_t bits = expect(Tag::Int).value;
         int64_t value;
-        std::memcpy(&value, &raw_.slot.value, sizeof value);
+        std::memcpy(&value, &bits, sizeof value);
         return value;
     }
 
     double readFloat() const {
-        expect(Tag::Float);
+        const uint64_t bits = expect(Tag::Float).value;
         double value;
-        std::memcpy(&value, &raw_.slot.value, sizeof value);
+        std::memcpy(&value, &bits, sizeof value);
         return value;
     }
 
@@ -468,8 +472,10 @@ public:
     }
 
 protected:
-    void expect(Tag expected) const {
-        if (tag() != expected) detail::fail("UnexpectedTag");
+    Slot expect(Tag expected) const {
+        const Slot current = slot();
+        if (current.tag != expected) detail::fail("UnexpectedTag");
+        return current;
     }
 
     xitdb_cursor raw_;

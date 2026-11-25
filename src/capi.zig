@@ -563,6 +563,13 @@ fn writePath(cursor: Cursor, parts: ?[*]const PathPart, len: usize, out: *Cursor
     }
 }
 
+fn cursorSlot(cursor: Cursor, out: *Slot) !void {
+    const handle = cursor.db orelse return error.NullPointer;
+    switch (handle.db) {
+        inline else => |*db, kind| out.* = fromSlot(try (try readCursor(kind, db, cursor)).slot()),
+    }
+}
+
 fn count(cursor: Cursor, out: *u64) !void {
     const handle = cursor.db orelse return error.NullPointer;
     switch (handle.db) {
@@ -618,6 +625,12 @@ export fn xitdb_cursor_read_path(cursor: *const Cursor, parts: ?[*]const PathPar
 
 export fn xitdb_cursor_write_path(cursor: *const Cursor, parts: ?[*]const PathPart, len: usize, out: *Cursor) c_int {
     return check(writePath(cursor.*, parts, len, out));
+}
+
+/// the slot the cursor points at. a root cursor only holds a snapshot of
+/// the root slot, so this reads the latest one.
+export fn xitdb_cursor_slot(cursor: *const Cursor, out: *Slot) c_int {
+    return check(cursorSlot(cursor.*, out));
 }
 
 export fn xitdb_cursor_count(cursor: *const Cursor, out: *u64) c_int {

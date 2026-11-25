@@ -431,10 +431,31 @@ static void testMemory() {
     std::remove("plain-compact.db");
 }
 
+// a root cursor is only a snapshot of the root slot, but everything read
+// through it sees the latest commit
+static void testRootCursor() {
+    Database db = Database::openMemory();
+    const WriteCursor stale = db.rootCursor();
+    WriteCursor root = db.rootCursor();
+    root.write(Uint{5});
+    CHECK(stale.tag() == Tag::Uint);
+    CHECK(stale.readUint() == 5);
+    CHECK(stale.slot() == root.slot());
+
+    // the same goes for collections that hold a root cursor
+    root.write(std::nullopt);
+    const WriteArrayList history(db.rootCursor());
+    history.append("a");
+    history.append("b");
+    CHECK(history.slot() == db.rootCursor().slot());
+    CHECK(history.readOnly().slot() == db.rootCursor().slot());
+}
+
 int main() {
     try {
         testFiles("test.db", "test-compact.db");
         testMemory();
+        testRootCursor();
     } catch (const std::exception &err) {
         std::cerr << "unexpected exception: " << err.what() << "\n";
         return 1;

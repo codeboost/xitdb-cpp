@@ -67,7 +67,12 @@ typedef struct {
     uint8_t full; /* for bytes: a format tag is stored with the byte array */
 } xitdb_slot;
 
-/* A slot, together with the place in the database it was read from. */
+/*
+ * A slot, together with the place in the database it was read from. The
+ * root cursor's slot is only a snapshot of the root, which goes stale after
+ * the next commit; xitdb_cursor_slot() and everything else that reads
+ * through the cursor reads the latest root instead.
+ */
 typedef struct {
     xitdb_db *db;
     xitdb_slot slot;
@@ -235,6 +240,9 @@ xitdb_result xitdb_cursor_read_path(const xitdb_cursor *cursor, const xitdb_path
 
 /* follows `parts` from the cursor, creating whatever is missing on the way */
 xitdb_result xitdb_cursor_write_path(const xitdb_cursor *cursor, const xitdb_path_part *parts, size_t len, xitdb_cursor *out);
+
+/* the slot the cursor points at, rereading the root for a root cursor */
+xitdb_result xitdb_cursor_slot(const xitdb_cursor *cursor, xitdb_slot *out);
 
 /* the number of items in a collection, or of bytes in a byte array */
 xitdb_result xitdb_cursor_count(const xitdb_cursor *cursor, uint64_t *out);
