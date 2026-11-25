@@ -635,6 +635,43 @@ static void testReplication(Database &source, Database &replica) {
     CHECK_ERROR(source.readCommitted(0, source.committedSize() + 1), "InvalidRange");
 }
 
+// a compacted database doesn't depend on its source staying open
+static void testCompactOutlivesSource() {
+    std::optional<Database> compacted;
+    {
+        Database source = Database::openMemory();
+        transact(source, [](const WriteHashMap &moment) { moment.put(sha1("a"), "a"); });
+        compacted.emplace(source.compact("outlives-compact.db"));
+    }
+    transact(*compacted, [](const WriteHashMap &moment) { moment.put(sha1("b"), "b"); });
+    CHECK(latest(*compacted).getCursor(sha1("a"))->readBytes() == "a");
+    CHECK(latest(*compacted).getCursor(sha1("b"))->readBytes() == "b");
+    compacted.reset();
+    std::remove("outlives-compact.db");
+}
+
+// replication writes to the database, so a read-only instance rejects it
+// and stays readable
+static void testReplicationReadOnly() {
+    FileOptions opts;
+    opts.truncate = true;
+    Database source = Database::openMemory();
+    transact(source, [](const WriteHashMap &moment) { moment.put(sha1("a"), "a"); });
+    {
+        Database replica = Database::openFile("readonly-replica.db", opts);
+        transact(replica, [](const WriteHashMap &moment) { moment.put(sha1("x"), "x"); });
+    }
+    FileOptions readOnly;
+    readOnly.readOnly = true;
+    Database reader = Database::openFile("readonly-replica.db", readOnly);
+    const uint64_t size = reader.committedSize();
+    CHECK_ERROR(reader.applyReplicated(0, source.readCommitted(0, source.committedSize())), "WriteNotAllowed");
+    CHECK(reader.committedSize() == size);
+    CHECK(latest(reader).getCursor(sha1("x"))->readBytes() == "x");
+    CHECK(!latest(reader).getCursor(sha1("a")));
+    std::remove("readonly-replica.db");
+}
+
 int main() {
     try {
         testFiles("test.db", "test-compact.db");
@@ -657,6 +694,8 @@ int main() {
         }
         std::remove("source.db");
         std::remove("replica.db");
+        testCompactOutlivesSource();
+        testReplicationReadOnly();
     } catch (const std::exception &err) {
         std::cerr << "unexpected exception: " << err.what() << "\n";
         return 1;

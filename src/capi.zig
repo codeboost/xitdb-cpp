@@ -481,6 +481,12 @@ fn compact(source: *Handle, path: [*:0]const u8, opts_maybe: ?*const FileOptions
             target.db = .{ .buffered_file = try db.compact(.buffered_file, target_opts, &offset_map) };
         },
     }
+    // upstream builds the target with the source's Io, which lives in the
+    // source handle and is freed when it is closed. the target must use its
+    // own so that it can outlive the source.
+    const io = target.threaded.io();
+    target.db.buffered_file.io = io;
+    target.db.buffered_file.core.file.io = io;
     return target;
 }
 
@@ -631,6 +637,9 @@ export fn xitdb_read_committed(handle: *Handle, start: u64, end: u64, sink: Sink
 }
 
 fn applyReplicated(handle: *Handle, start: u64, len: u64, source: Source, userdata: ?*anyopaque) !void {
+    // upstream updates the in-memory header before the write to the file
+    // fails, which would leave a read-only instance unable to read
+    if (handle.read_only) return error.WriteNotAllowed;
     var buffer: [STREAM_BUFFER_SIZE]u8 = undefined;
     var reader: SourceReader = .{
         .source = source,
