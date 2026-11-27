@@ -5,6 +5,11 @@
 
 #include "xitdb.hpp"
 
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -126,6 +131,9 @@ static void testHashCollections(Database &db) {
         counted.put(sha1("b"), Uint{2});
         counted.put(sha1("b"), Uint{3});
         CHECK(counted.count() == 2);
+        CHECK(counted.getCursor(sha1("b"))->readUint() == 3);
+        CHECK(!counted.getSlot(sha1("missing")));
+        CHECK(counted.getKeyValuePair(sha1("a"))->valueCursor.readUint() == 1);
 
         const WriteHashSet set(moment.putCursor(sha1("set")));
         set.put(sha1("a"), "a");
@@ -137,6 +145,8 @@ static void testHashCollections(Database &db) {
         countedSet.put(sha1("a"), "a");
         countedSet.put(sha1("b"), "b");
         CHECK(countedSet.count() == 2);
+        CHECK(countedSet.contains(sha1("a")));
+        CHECK(countedSet.getCursor(sha1("b"))->readBytes() == "b");
     });
 
     const ReadHashMap moment = latest(db);
@@ -344,6 +354,22 @@ static void testTransactions(Database &db) {
     CHECK(history.count() == before);
 }
 
+static void testUnfinishedWriterRollsBack(Database &db) {
+    WriteArrayList history(db.rootCursor());
+    const auto before = db.replicaState();
+    CHECK_ERROR(history.appendContext({}, [](WriteCursor &entry) {
+        auto writer = entry.writer();
+        writer.write(std::string(1024 * 1024, 'x'));
+    }), "UnfinishedWriter");
+    CHECK(db.replicaState() == before);
+    // Abandoning a writer in a nested callback also aborts the outer commit.
+    CHECK_ERROR(history.appendContext({}, [](WriteCursor &entry) {
+        WriteArrayList nested(entry);
+        nested.appendContext({}, [](WriteCursor &child) { auto writer = child.writer(); });
+    }), "UnfinishedWriter");
+    CHECK(db.replicaState() == before);
+}
+
 static void testStreams(Database &db) {
     transact(db, [](const WriteHashMap &moment) {
         WriteCursor cursor = moment.putCursor(sha1("stream"));
@@ -389,6 +415,7 @@ static void testFiles(const std::string &path, const std::string &compactPath) {
         testSortedCollections(db);
         testCloneAndFreeze(db);
         testTransactions(db);
+        testUnfinishedWriterRollsBack(db);
         testStreams(db);
 
         const Header header = db.header();
@@ -446,6 +473,7 @@ static void testMemory() {
     testSortedCollections(db);
     testCloneAndFreeze(db);
     testTransactions(db);
+    testUnfinishedWriterRollsBack(db);
     testStreams(db);
 
     // an in-memory database is just bytes, and can be loaded back from them
@@ -474,6 +502,24 @@ static void testMemory() {
 
 // a root cursor is only a snapshot of the root slot, but everything read
 // through it sees the latest commit
+static void testRetainedRootReadsLatestBytesAndIndex() {
+    auto db = Database::openMemory();
+    auto retained = db.rootCursor();
+    db.rootCursor().write(Bytes{"coffee", FormatTag{'c', 'f'}});
+    CHECK(retained.readBytesObject().value == "coffee");
+    CHECK((retained.readBytesObject().formatTag == FormatTag{'c', 'f'}));
+    char bytes[8];
+    size_t len = 0;
+    uint8_t tag[2], hasTag;
+    CHECK(xitdb_cursor_read_bytes(&retained.raw(), reinterpret_cast<uint8_t *>(bytes),
+                                  sizeof bytes, &len, &tag, &hasTag) == XITDB_OK);
+    CHECK(len == 6 && std::string_view(bytes, len) == "coffee");
+    db.rootCursor().write({});
+    WriteSortedSet(db.rootCursor()).put("a");
+    const auto first = retained.iteratorFromIndex(0).next();
+    CHECK(first && first->readBytes() == "a");
+}
+
 static void testRootCursor() {
     Database db = Database::openMemory();
     const WriteCursor stale = db.rootCursor();
@@ -494,6 +540,25 @@ static void testRootCursor() {
 
 // every write to a root map is a transaction of its own, so a key must be
 // written in the same one as its lookup
+static void testDuplicateRootSetInsertKeepsCommit() {
+    auto check = [](Database &db, auto put) {
+        put();
+        const auto before = db.replicaState();
+        put();
+        CHECK(db.replicaState() == before);
+        db.runContext([&](WriteCursor &) { CHECK_ERROR(put(), "NestedTopLevelWrite"); });
+    };
+    auto hashes = Database::openMemory();
+    WriteHashSet set(hashes.rootCursor());
+    check(hashes, [&] { set.put(sha1("x"), "x"); });
+    auto counted = Database::openMemory();
+    WriteCountedHashSet countedSet(counted.rootCursor());
+    check(counted, [&] { countedSet.put(sha1("x"), "x"); });
+    auto sorted = Database::openMemory();
+    WriteSortedSet sortedSet(sorted.rootCursor());
+    check(sorted, [&] { sortedSet.put("x"); });
+}
+
 static void testRootHashCollections() {
     Database mapDb = Database::openMemory();
     const WriteHashMap map(mapDb.rootCursor());
@@ -672,12 +737,62 @@ static void testReplicationReadOnly() {
     std::remove("readonly-replica.db");
 }
 
+static void testIteratorMemoryAndDeepTraversal() {
+    auto db = Database::openMemory();
+    auto root = db.rootCursor();
+    xitdb_iter *empty = nullptr;
+    CHECK(xitdb_iter_open(&root.raw(), &empty) == XITDB_OK);
+    // A shallow iterator should fit in a single 4 KiB page.
+#if defined(__APPLE__)
+    CHECK(malloc_size(empty) <= 4096);
+#elif defined(__GLIBC__)
+    CHECK(malloc_usable_size(empty) <= 4096);
+#endif
+    xitdb_iter_close(empty);
+    db.runContext([](WriteCursor &cursor) {
+        WriteArrayList list(cursor);
+        for (unsigned i = 0; i < 1024; ++i) list.append(Uint{i});
+    });
+    ReadArrayList list(root);
+    unsigned i = 0;
+    for (const auto &item : list.iterator()) CHECK(item.readUint() == i++);
+    CHECK(i == 1024);
+    i = 253;
+    for (const auto &item : list.iteratorFrom(253)) CHECK(item.readUint() == i++);
+    CHECK(i == 1024);
+}
+
+static void testExpiredCursorCannotChangeHistory() {
+    auto db = Database::openMemory();
+    WriteArrayList history(db.rootCursor());
+    std::optional<WriteCursor> expired;
+    history.appendContext(Uint{7}, [&](WriteCursor &entry) { expired = entry; });
+    const ReadArrayList snapshot(*db.rootCursor().readPath({}));
+    history.appendContext(Uint{8}, [&](WriteCursor &) {
+        CHECK_ERROR(expired->write(Uint{9}), "ExpectedTxStart");
+    });
+    CHECK(snapshot.getCursor(0)->readUint() == 7);
+    // A path callback can return a cursor. It cannot give an expired cursor
+    // a new transaction by returning it from a later write.
+    history.appendContext({}, [&](WriteCursor &entry) {
+        auto returnSaved = [](xitdb_cursor *out, void *saved) -> int {
+            *out = static_cast<WriteCursor *>(saved)->raw();
+            return 0;
+        };
+        CHECK_ERROR(entry.writePath({path::ctx(returnSaved, &*expired)}), "ExpectedTxStart");
+    });
+}
+
 int main() {
     try {
         testFiles("test.db", "test-compact.db");
         testMemory();
+        testExpiredCursorCannotChangeHistory();
+        testIteratorMemoryAndDeepTraversal();
         testRootCursor();
+        testRetainedRootReadsLatestBytesAndIndex();
         testRootHashCollections();
+        testDuplicateRootSetInsertKeepsCommit();
         testRunContext();
         testLinkedArrayListAppendContext();
         {

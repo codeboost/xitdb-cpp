@@ -131,6 +131,8 @@ and `SortedSet`.
   can't be written through after it ends (`ExpectedTxStart`).
 * **Exceptions thrown inside `appendContext` or `runContext` abort the transaction** and are
   rethrown to the caller. (They're carried across the Zig frames in between rather than unwound through them.)
+* **Streaming writes:** call `Writer::finish()` before returning from the transaction. An unfinished writer
+  aborts the whole transaction with `UnfinishedWriter`, including bytes already flushed to storage.
 * **Threads:** a `Database` isn't thread safe, but reads never block writes. Give each reader
   thread its own instance, opened with `FileOptions::readOnly`. (Opening a file for writing
   can write to it, as an empty file becomes a new database.) Writes must come from one

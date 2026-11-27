@@ -38,6 +38,7 @@ pub const Cursor = extern struct {
     frozen_at: u64,
     has_position: u8,
     writable: u8,
+    transaction_id: u64,
 };
 
 pub const Hash = extern struct {
@@ -135,7 +136,7 @@ const default_file_options: FileOptions = .{
     .truncate = 0,
     .buffered = 1,
     .fsync = 1,
-    .lock = @intFromEnum(LockKind.exclusive),
+    .lock = @backingInt(LockKind.exclusive),
     .lock_nonblocking = 0,
     .hash_id = "sha1".*,
     .buffer_max_size = 0,
@@ -166,6 +167,9 @@ pub const Handle = struct {
     file: ?std.Io.File,
     buffer: std.Io.Writer.Allocating,
     read_only: bool,
+    transaction_id: u64 = 0,
+    callback_depth: usize = 0,
+    unfinished_writers: usize = 0,
     db: union(xitdb.DatabaseKind) {
         memory: DB(.memory),
         file: DB(.file),
@@ -250,6 +254,8 @@ fn WriterState(comptime kind: xitdb.DatabaseKind) type {
         handle: *Handle,
         cursor: DB(kind).Cursor(.read_write),
         writer: DB(kind).Cursor(.read_write).Writer,
+        transaction_id: u64,
+        finished: bool = false,
         buffer: [STREAM_BUFFER_SIZE]u8,
     };
 }
@@ -260,12 +266,60 @@ pub const Writer = union(xitdb.DatabaseKind) {
     buffered_file: WriterState(.buffered_file),
 };
 
+// Keep two levels with the handle. Only deeper trees need another allocation.
+fn IteratorStack(comptime T: type, comptime max_depth: usize) type {
+    return struct {
+        const Self = @This();
+        local: [2]T = undefined,
+        local_len: usize = 0,
+        heap: std.ArrayList(T) = .empty,
+
+        pub fn init(len: usize) !Self {
+            std.debug.assert(len == 0);
+            return .{};
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.heap.deinit(allocator);
+        }
+
+        pub fn slice(self: *Self) []T {
+            return if (self.heap.capacity == 0) self.local[0..self.local_len] else self.heap.items;
+        }
+
+        pub fn append(self: *Self, level: T) !void {
+            if (self.slice().len == max_depth) return error.Overflow;
+            if (self.heap.capacity == 0) {
+                if (self.local_len < self.local.len) {
+                    self.local[self.local_len] = level;
+                    self.local_len += 1;
+                    return;
+                }
+                try self.heap.ensureTotalCapacity(allocator, self.local_len + 1);
+                self.heap.appendSliceAssumeCapacity(self.local[0..self.local_len]);
+            }
+            try self.heap.append(allocator, level);
+        }
+
+        pub fn pop(self: *Self) ?T {
+            if (self.heap.capacity != 0) return self.heap.pop();
+            if (self.local_len == 0) return null;
+            self.local_len -= 1;
+            return self.local[self.local_len];
+        }
+    };
+}
+
+fn BindingIter(comptime kind: xitdb.DatabaseKind) type {
+    return DB(kind).IteratorWithStack(.read_only, IteratorStack);
+}
+
 pub const Iter = struct {
     handle: *Handle,
     state: union(xitdb.DatabaseKind) {
-        memory: DB(.memory).Cursor(.read_only).Iter,
-        file: DB(.file).Cursor(.read_only).Iter,
-        buffered_file: DB(.buffered_file).Cursor(.read_only).Iter,
+        memory: BindingIter(.memory),
+        file: BindingIter(.file),
+        buffered_file: BindingIter(.buffered_file),
     },
 };
 
@@ -294,7 +348,7 @@ fn toSlot(slot: Slot) !xitdb.Slot {
 fn fromSlot(slot: xitdb.Slot) Slot {
     return .{
         .value = slot.value,
-        .tag = @intFromEnum(slot.tag),
+        .tag = @backingInt(slot.tag),
         .full = @intFromBool(slot.full),
     };
 }
@@ -316,6 +370,7 @@ fn fromZigCursor(handle: *Handle, zig_cursor: anytype, writable: bool) Cursor {
         .frozen_at = zig_cursor.frozen_at,
         .has_position = @intFromBool(slot_ptr.position != null),
         .writable = @intFromBool(writable),
+        .transaction_id = if (writable) handle.transaction_id else 0,
     };
 }
 
@@ -357,8 +412,14 @@ fn CallbackCtx(comptime kind: xitdb.DatabaseKind) type {
         userdata: ?*anyopaque,
 
         pub fn run(self: @This(), cursor: *DB(kind).Cursor(.read_write)) !void {
+            self.handle.callback_depth += 1;
+            defer self.handle.callback_depth -= 1;
             var c_cursor = fromZigCursor(self.handle, cursor.*, true);
             if (self.callback(&c_cursor, self.userdata) != 0) return error.CallbackFailed;
+            if (self.handle.callback_depth == 1 and self.handle.unfinished_writers != 0)
+                return error.UnfinishedWriter;
+            if (c_cursor.db != self.handle or c_cursor.writable == 0) return error.WriteNotAllowed;
+            if (c_cursor.transaction_id != self.handle.transaction_id) return error.ExpectedTxStart;
             // the callback may have written to the cursor itself, or frozen it
             cursor.slot_ptr = try toSlotPointer(c_cursor);
             cursor.frozen_at = c_cursor.frozen_at;
@@ -422,8 +483,18 @@ fn readCursor(comptime kind: xitdb.DatabaseKind, db: *DB(kind), cursor: Cursor) 
     return .{ .slot_ptr = try toSlotPointer(cursor), .db = db, .frozen_at = cursor.frozen_at };
 }
 
+// A root cursor follows new commits. Pin one commit before inspecting its
+// type and using it to dispatch a second operation.
+fn snapshot(comptime kind: xitdb.DatabaseKind, db: *DB(kind), cursor: Cursor) !DB(kind).Cursor(.read_only) {
+    const current = try readCursor(kind, db, cursor);
+    return try current.readPath(void, &.{}) orelse .{ .db = db, .slot_ptr = .{ .position = null, .slot = .{} } };
+}
+
 fn writeCursor(comptime kind: xitdb.DatabaseKind, db: *DB(kind), cursor: Cursor) !DB(kind).Cursor(.read_write) {
     if (cursor.writable == 0) return error.WriteNotAllowed;
+    if (cursor.transaction_id != 0 and
+        (db.tx_start == null or cursor.transaction_id != cursor.db.?.transaction_id))
+        return error.ExpectedTxStart;
     return .{ .slot_ptr = try toSlotPointer(cursor), .db = db, .frozen_at = cursor.frozen_at };
 }
 
@@ -517,6 +588,7 @@ export fn xitdb_root_cursor(handle: *Handle, out: *Cursor) void {
     switch (handle.db) {
         inline else => |*db| out.* = fromZigCursor(handle, db.rootCursor(), !handle.read_only),
     }
+    out.transaction_id = 0;
 }
 
 export fn xitdb_freeze(handle: *Handle) c_int {
@@ -696,8 +768,14 @@ fn writePath(cursor: Cursor, parts: ?[*]const PathPart, len: usize, out: *Cursor
             var buffer: [MAX_PATH_PARTS]Path(kind) = undefined;
             const path = try toPath(kind, handle, parts, len, &buffer);
             const zig_cursor = try writeCursor(kind, db, cursor);
+            const root = cursor.transaction_id == 0;
+            if (root and db.tx_start == null) {
+                handle.transaction_id = try std.math.add(u64, handle.transaction_id, 1);
+                handle.unfinished_writers = 0;
+            }
             const next = try zig_cursor.writePath(CallbackCtx(kind), path);
             out.* = fromZigCursor(handle, next, true);
+            if (root and next.slot_ptr.position == cursor.position) out.transaction_id = 0;
         },
     }
 }
@@ -732,7 +810,7 @@ fn readBytes(cursor: Cursor, buffer: ?[*]u8, capacity: usize, out_len: *usize, f
     const dest: []u8 = if (capacity == 0) &.{} else (buffer orelse return error.NullPointer)[0..capacity];
     switch (handle.db) {
         inline else => |*db, kind| {
-            const zig_cursor = try readCursor(kind, db, cursor);
+            const zig_cursor = try snapshot(kind, db, cursor);
             // an unset value reads as an empty byte array
             if (zig_cursor.slot_ptr.slot.tag == .none) {
                 out_len.* = 0;
@@ -767,6 +845,14 @@ fn sortedRank(cursor: Cursor, key: []const u8, out: *u64) !void {
             out.* = try map.rank(key);
         },
     }
+}
+
+export fn xitdb_cursor_is_idle_root(cursor: *const Cursor) u8 {
+    const handle = cursor.db orelse return 0;
+    if (cursor.transaction_id != 0 or cursor.writable == 0) return 0;
+    return switch (handle.db) {
+        inline else => |*db| @intFromBool(db.tx_start == null),
+    };
 }
 
 export fn xitdb_cursor_read_path(cursor: *const Cursor, parts: ?[*]const PathPart, len: usize, out: *Cursor, found: *u8) c_int {
@@ -872,6 +958,7 @@ fn writerOpen(cursor: Cursor) !*Writer {
                 .handle = handle,
                 .cursor = try writeCursor(kind, db, cursor),
                 .writer = undefined,
+                .transaction_id = cursor.transaction_id,
                 .buffer = undefined,
             });
             // the writer points at the cursor, so both must stay at this address
@@ -879,6 +966,7 @@ fn writerOpen(cursor: Cursor) !*Writer {
             state.writer = try state.cursor.writer(&state.buffer);
         },
     }
+    handle.unfinished_writers += 1;
     return writer;
 }
 
@@ -887,9 +975,16 @@ export fn xitdb_writer_open(cursor: *const Cursor, out: *?*Writer) c_int {
     return 0;
 }
 
+fn checkWriter(state: anytype) !void {
+    if (state.finished) return error.WriterFinished;
+    if (state.cursor.db.tx_start == null or state.transaction_id != state.handle.transaction_id)
+        return error.ExpectedTxStart;
+}
+
 export fn xitdb_writer_write(writer: *Writer, bytes: ?[*]const u8, len: usize) c_int {
     switch (writer.*) {
         inline else => |*state| {
+            checkWriter(state) catch |err| return check(err);
             const slice = toBytes(bytes, len) catch |err| return check(err);
             return check(state.writer.interface.writeAll(slice));
         },
@@ -898,17 +993,23 @@ export fn xitdb_writer_write(writer: *Writer, bytes: ?[*]const u8, len: usize) c
 
 export fn xitdb_writer_seek(writer: *Writer, offset: u64) c_int {
     switch (writer.*) {
-        inline else => |*state| return check(state.writer.seekTo(offset)),
+        inline else => |*state| {
+            checkWriter(state) catch |err| return check(err);
+            return check(state.writer.seekTo(offset));
+        },
     }
 }
 
-/// nothing is stored until this is called. `format_tag` may be null.
+/// publishes the byte array in this transaction. `format_tag` may be null.
 /// `out` receives the cursor, which now points at the new byte array.
 export fn xitdb_writer_finish(writer: *Writer, format_tag: ?*const [2]u8, out: *Cursor) c_int {
     switch (writer.*) {
         inline else => |*state| {
+            checkWriter(state) catch |err| return check(err);
             state.writer.format_tag = if (format_tag) |tag| tag.* else null;
             state.writer.finish() catch |err| return check(err);
+            state.finished = true;
+            state.handle.unfinished_writers -= 1;
             out.* = fromZigCursor(state.handle, state.cursor, true);
             return 0;
         },
@@ -933,8 +1034,8 @@ fn iterOpen(cursor: Cursor, start: IterStart) !*Iter {
     errdefer allocator.destroy(iter);
     switch (handle.db) {
         inline else => |*db, kind| {
-            const ZigIter = DB(kind).Cursor(.read_only).Iter;
-            const zig_cursor = try readCursor(kind, db, cursor);
+            const ZigIter = BindingIter(kind);
+            const zig_cursor = try snapshot(kind, db, cursor);
             const zig_iter = switch (start) {
                 .beginning => try ZigIter.init(zig_cursor),
                 .index => |index| switch (zig_cursor.slot_ptr.slot.tag) {
@@ -985,7 +1086,12 @@ export fn xitdb_iter_next(iter: *Iter, out: *Cursor, found: *u8) c_int {
 }
 
 export fn xitdb_iter_close(iter: ?*Iter) void {
-    if (iter) |i| allocator.destroy(i);
+    if (iter) |i| {
+        switch (i.state) {
+            inline else => |*state| state.deinit(),
+        }
+        allocator.destroy(i);
+    }
 }
 
 // misc

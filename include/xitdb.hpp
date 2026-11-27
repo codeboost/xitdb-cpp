@@ -400,7 +400,9 @@ public:
     std::string readBytes(std::optional<size_t> maxSize = std::nullopt) const { return readBytesObject(maxSize).value; }
 
     BytesObject readBytesObject(std::optional<size_t> maxSize = std::nullopt) const {
-        const uint64_t size = count();
+        const auto snapshot = readPath({});
+        if (!snapshot) return {};
+        const uint64_t size = snapshot->count();
         if (maxSize && size > *maxSize) detail::fail("StreamTooLong");
 
         BytesObject result;
@@ -408,7 +410,7 @@ public:
         size_t len = 0;
         uint8_t formatTag[2] = {0, 0};
         uint8_t hasFormatTag = 0;
-        detail::check(xitdb_cursor_read_bytes(&raw_, reinterpret_cast<uint8_t *>(result.value.data()),
+        detail::check(xitdb_cursor_read_bytes(&snapshot->raw_, reinterpret_cast<uint8_t *>(result.value.data()),
                                               result.value.size(), &len, &formatTag, &hasFormatTag));
         result.value.resize(len);
         if (hasFormatTag) result.formatTag = FormatTag{static_cast<char>(formatTag[0]), static_cast<char>(formatTag[1])};
@@ -533,6 +535,7 @@ public:
     ReadCursor readOnly() const {
         xitdb_cursor raw = raw_;
         raw.writable = 0;
+        raw.transaction_id = 0;
         return ReadCursor(raw);
     }
 
@@ -568,7 +571,7 @@ private:
     friend class Writer;
 };
 
-/// Writes a byte array incrementally. Nothing is stored until finish().
+/// Call finish() before the transaction returns. An unfinished writer aborts the commit.
 class Writer {
 public:
     Writer(Writer &&other) noexcept : writer_(std::exchange(other.writer_, nullptr)), parent_(other.parent_) {}
@@ -589,7 +592,9 @@ public:
     void finish(std::optional<FormatTag> formatTag = std::nullopt) {
         uint8_t tag[2] = {0, 0};
         if (formatTag) std::memcpy(tag, formatTag->data(), 2);
-        detail::check(xitdb_writer_finish(writer_, formatTag ? &tag : nullptr, &parent_->raw_));
+        xitdb_cursor updated;
+        detail::check(xitdb_writer_finish(writer_, formatTag ? &tag : nullptr, &updated));
+        parent_->raw_ = updated;
     }
 
 private:
@@ -688,7 +693,9 @@ void writePathContext(const WriteCursor &cursor, std::initializer_list<path::Par
 /// hash should never change. The lookup and the write are one path, so
 /// they are one transaction even when the map is the root.
 inline void writeKeyIfEmpty(const WriteCursor &map, const Hash &hash, const Data &data) {
-    writePathContext(map, {path::hashMapGetKey(hash)}, [&](WriteCursor &key) { key.writeIfEmpty(data); });
+    const auto keyPath = path::hashMapGetKey(hash);
+    if (xitdb_cursor_is_idle_root(&map.raw()) && map.readPath({keyPath})) return;
+    writePathContext(map, {keyPath}, [&](WriteCursor &key) { key.writeIfEmpty(data); });
 }
 
 /// What every collection has in common: a cursor pointing at it.
@@ -716,10 +723,15 @@ protected:
 
 } // namespace detail
 
-class ReadHashMap : public detail::Collection<ReadCursor> {
-public:
-    explicit ReadHashMap(const ReadCursor &cursor) : Collection(expectTag(cursor, {Tag::HashMap, Tag::HashSet})) {}
+namespace detail {
 
+template <class CursorT>
+class HashMapView : public Collection<CursorT> {
+protected:
+    using Collection<CursorT>::Collection;
+    using Collection<CursorT>::cursor_;
+
+public:
     std::optional<ReadCursor> getCursor(const Hash &hash) const { return cursor_.readPath({path::hashMapGetValue(hash)}); }
     std::optional<Slot> getSlot(const Hash &hash) const { return cursor_.readPathSlot({path::hashMapGetValue(hash)}); }
     std::optional<ReadCursor> getKeyCursor(const Hash &hash) const { return cursor_.readPath({path::hashMapGetKey(hash)}); }
@@ -729,23 +741,24 @@ public:
         if (!cursor) return std::nullopt;
         return cursor->readKeyValuePair();
     }
+};
+
+} // namespace detail
+
+class ReadHashMap : public detail::HashMapView<ReadCursor> {
+public:
+    explicit ReadHashMap(const ReadCursor &cursor) : HashMapView(expectTag(cursor, {Tag::HashMap, Tag::HashSet})) {}
 
 protected:
     struct Unchecked {};
-    ReadHashMap(const ReadCursor &cursor, Unchecked) : Collection(cursor) {}
+    ReadHashMap(const ReadCursor &cursor, Unchecked) : HashMapView(cursor) {}
 };
 
-class WriteHashMap : public detail::Collection<WriteCursor> {
+class WriteHashMap : public detail::HashMapView<WriteCursor> {
 public:
     explicit WriteHashMap(const WriteCursor &cursor) : WriteHashMap(cursor, path::hashMapInit(false, false)) {}
 
     ReadHashMap readOnly() const { return ReadHashMap(cursor_.readOnly()); }
-
-    std::optional<ReadCursor> getCursor(const Hash &hash) const { return readOnly().getCursor(hash); }
-    std::optional<Slot> getSlot(const Hash &hash) const { return readOnly().getSlot(hash); }
-    std::optional<ReadCursor> getKeyCursor(const Hash &hash) const { return readOnly().getKeyCursor(hash); }
-    std::optional<Slot> getKeySlot(const Hash &hash) const { return readOnly().getKeySlot(hash); }
-    std::optional<KeyValuePair> getKeyValuePair(const Hash &hash) const { return readOnly().getKeyValuePair(hash); }
 
     void put(const Hash &hash, const Data &data) const { cursor_.writePath({path::hashMapGetValue(hash), path::write(data)}); }
     WriteCursor putCursor(const Hash &hash) const { return cursor_.writePath({path::hashMapGetValue(hash)}); }
@@ -767,7 +780,7 @@ public:
     }
 
 protected:
-    WriteHashMap(const WriteCursor &cursor, const path::Part &init) : Collection(cursor.writePath({init})) {}
+    WriteHashMap(const WriteCursor &cursor, const path::Part &init) : HashMapView(cursor.writePath({init})) {}
 };
 
 class ReadCountedHashMap : public ReadHashMap {
@@ -786,28 +799,36 @@ public:
     uint64_t count() const { return cursor_.count(); }
 };
 
-class ReadHashSet : public detail::Collection<ReadCursor> {
-public:
-    explicit ReadHashSet(const ReadCursor &cursor) : Collection(expectTag(cursor, {Tag::HashMap, Tag::HashSet})) {}
+namespace detail {
 
+template <class CursorT>
+class HashSetView : public Collection<CursorT> {
+protected:
+    using Collection<CursorT>::Collection;
+    using Collection<CursorT>::cursor_;
+
+public:
     std::optional<ReadCursor> getCursor(const Hash &hash) const { return cursor_.readPath({path::hashMapGetKey(hash)}); }
     std::optional<Slot> getSlot(const Hash &hash) const { return cursor_.readPathSlot({path::hashMapGetKey(hash)}); }
     bool contains(const Hash &hash) const { return getCursor(hash).has_value(); }
+};
+
+} // namespace detail
+
+class ReadHashSet : public detail::HashSetView<ReadCursor> {
+public:
+    explicit ReadHashSet(const ReadCursor &cursor) : HashSetView(expectTag(cursor, {Tag::HashMap, Tag::HashSet})) {}
 
 protected:
     struct Unchecked {};
-    ReadHashSet(const ReadCursor &cursor, Unchecked) : Collection(cursor) {}
+    ReadHashSet(const ReadCursor &cursor, Unchecked) : HashSetView(cursor) {}
 };
 
-class WriteHashSet : public detail::Collection<WriteCursor> {
+class WriteHashSet : public detail::HashSetView<WriteCursor> {
 public:
     explicit WriteHashSet(const WriteCursor &cursor) : WriteHashSet(cursor, path::hashMapInit(false, true)) {}
 
     ReadHashSet readOnly() const { return ReadHashSet(cursor_.readOnly()); }
-
-    std::optional<ReadCursor> getCursor(const Hash &hash) const { return readOnly().getCursor(hash); }
-    std::optional<Slot> getSlot(const Hash &hash) const { return readOnly().getSlot(hash); }
-    bool contains(const Hash &hash) const { return readOnly().contains(hash); }
 
     void put(const Hash &hash, const Data &data) const { detail::writeKeyIfEmpty(cursor_, hash, data); }
     WriteCursor putCursor(const Hash &hash) const { return cursor_.writePath({path::hashMapGetKey(hash)}); }
@@ -824,7 +845,7 @@ public:
     }
 
 protected:
-    WriteHashSet(const WriteCursor &cursor, const path::Part &init) : Collection(cursor.writePath({init})) {}
+    WriteHashSet(const WriteCursor &cursor, const path::Part &init) : HashSetView(cursor.writePath({init})) {}
 };
 
 class ReadCountedHashSet : public ReadHashSet {
@@ -932,7 +953,11 @@ public:
     std::optional<KeyValuePair> getIndexKeyValuePair(int64_t index) const { return readOnly().getIndexKeyValuePair(index); }
     uint64_t rank(std::string_view key) const { return cursor_.sortedRank(key); }
 
-    void put(std::string_view key) const { cursor_.writePath({path::sortedMapGetKey(key)}); }
+    void put(std::string_view key) const {
+        const auto keyPath = path::sortedMapGetKey(key);
+        if (xitdb_cursor_is_idle_root(&cursor_.raw()) && cursor_.readPath({keyPath})) return;
+        cursor_.writePath({keyPath});
+    }
 
     /// Returns false if the key wasn't there.
     bool remove(std::string_view key) const {

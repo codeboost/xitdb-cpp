@@ -81,6 +81,7 @@ typedef struct {
     uint64_t frozen_at; /* see xitdb_cursor_freeze */
     uint8_t has_position;
     uint8_t writable;
+    uint64_t transaction_id; /* zero for root and read-only cursors */
 } xitdb_cursor;
 
 typedef struct {
@@ -295,6 +296,9 @@ xitdb_result xitdb_apply_replicated(xitdb_db *db, uint64_t start, uint64_t len, 
 
 /* cursor */
 
+/* Whether a write would begin a top-level transaction on this cursor. */
+uint8_t xitdb_cursor_is_idle_root(const xitdb_cursor *cursor);
+
 /* follows `parts` from the cursor. `found` is 0 if nothing is there. */
 xitdb_result xitdb_cursor_read_path(const xitdb_cursor *cursor, const xitdb_path_part *parts, size_t len, xitdb_cursor *out, uint8_t *found);
 
@@ -340,7 +344,8 @@ xitdb_result xitdb_writer_open(const xitdb_cursor *cursor, xitdb_writer **out);
 xitdb_result xitdb_writer_write(xitdb_writer *writer, const uint8_t *bytes, size_t len);
 xitdb_result xitdb_writer_seek(xitdb_writer *writer, uint64_t offset);
 /*
- * Nothing is stored until this is called. `format_tag` may be NULL. `out`
+ * An unfinished writer aborts its transaction with UnfinishedWriter.
+ * Finish once, before the transaction returns. `format_tag` may be NULL. `out`
  * receives the cursor, which now points at the new byte array.
  */
 xitdb_result xitdb_writer_finish(xitdb_writer *writer, const uint8_t (*format_tag)[2], xitdb_cursor *out);
