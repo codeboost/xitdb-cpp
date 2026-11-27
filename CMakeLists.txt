@@ -64,14 +64,47 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     target_link_libraries(xitdb-example PRIVATE xitdb)
 
     enable_testing()
-    add_executable(xitdb-test test.cpp)
-    target_link_libraries(xitdb-test PRIVATE xitdb)
-    add_test(NAME xitdb-test COMMAND xitdb-test)
+    # test.cpp covers the low-level bindings, test-api.cpp the high-level API,
+    # and test-readme.cpp the examples in README.md and README-LOWLEVEL.md
+    foreach(test test test-api test-readme)
+        add_executable(xitdb-${test} ${test}.cpp)
+        target_link_libraries(xitdb-${test} PRIVATE xitdb)
+        add_test(NAME xitdb-${test} COMMAND xitdb-${test})
+    endforeach()
 
-    # examples/NAME.cpp. ctest runs them too, to catch breakage.
-    foreach(example ledger)
+    # runs a program and compares what it prints with a file
+    set(XITDB_CHECK_OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/check-output.cmake)
+    file(WRITE ${XITDB_CHECK_OUTPUT} [=[
+# EMULATOR is the target's CROSSCOMPILING_EMULATOR, if any, joined with "|"
+string(REPLACE "|" ";" emulator "${EMULATOR}")
+execute_process(COMMAND ${emulator} ${PROGRAM} OUTPUT_VARIABLE actual RESULT_VARIABLE result)
+if(NOT result EQUAL 0)
+    message(FATAL_ERROR "${PROGRAM} exited with ${result}")
+endif()
+file(READ ${EXPECTED} expected)
+if(NOT actual STREQUAL expected)
+    message(FATAL_ERROR "${PROGRAM} printed:\n${actual}\nbut ${EXPECTED} has:\n${expected}")
+endif()
+]=])
+
+    # examples/NAME.cpp. ctest runs them too, to catch breakage. ledger.cpp
+    # (the low-level API) and ledger-api.cpp (the high-level one) are the
+    # same program, so both must print examples/ledger.expected.txt.
+    foreach(example ledger ledger-api)
         add_executable(${example} examples/${example}.cpp)
         target_link_libraries(${example} PRIVATE xitdb)
-        add_test(NAME example-${example} COMMAND ${example})
+        if(example MATCHES "^ledger")
+            # a script launches the program, so it is given the emulator
+            # that ctest would otherwise have run it with
+            set(XITDB_EMULATOR "")
+            if(CMAKE_CROSSCOMPILING)
+                set(XITDB_EMULATOR "$<JOIN:$<TARGET_PROPERTY:${example},CROSSCOMPILING_EMULATOR>,|>")
+            endif()
+            add_test(NAME example-${example}
+                COMMAND ${CMAKE_COMMAND} -DPROGRAM=$<TARGET_FILE:${example}> "-DEMULATOR=${XITDB_EMULATOR}"
+                    -DEXPECTED=${CMAKE_CURRENT_SOURCE_DIR}/examples/ledger.expected.txt -P ${XITDB_CHECK_OUTPUT})
+        else()
+            add_test(NAME example-${example} COMMAND ${example})
+        endif()
     endforeach()
 endif()

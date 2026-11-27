@@ -17,6 +17,11 @@
         "test.cpp",
         "CMakeLists.txt",
         "README.md",
+        "examples",
+        "test-api.cpp",
+        "test-readme.cpp",
+        "API.md",
+        "README-LOWLEVEL.md",
     },
     .fingerprint = 0x5c3c801ba5999ecd,
 }

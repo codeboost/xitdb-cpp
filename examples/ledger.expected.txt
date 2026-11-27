@@ -1,0 +1,10 @@
+bob -> carol 500.00 failed: insufficient funds. carol had been credited,
+but nothing was committed: the ledger still has 4 moments.
+
+moment 0  open accounts         alice  100.00  bob   50.00  carol    0.00
+moment 1  alice -> bob 30.00    alice   70.00  bob   80.00  carol    0.00
+moment 2  bob -> carol 45.00    alice   70.00  bob   35.00  carol   45.00
+moment 3  carol -> alice 5.00   alice   75.00  bob   35.00  carol   40.00
+
+alice over time: 100.00 70.00 70.00 75.00
+total at each moment: 150.00 150.00 150.00 150.00

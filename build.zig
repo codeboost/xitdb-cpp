@@ -36,6 +36,7 @@ pub fn build(b: *std.Build) void {
     lib.root_module.addObject(obj);
     lib.installHeader(b.path("include/xitdb.h"), "xitdb.h");
     lib.installHeader(b.path("include/xitdb.hpp"), "xitdb.hpp");
+    lib.installHeader(b.path("include/xitdb-api.hpp"), "xitdb-api.hpp");
     b.installArtifact(lib);
 
     // for other build systems (see CMakeLists.txt). they get the object
@@ -66,28 +67,35 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Build and run the C++ example");
     run_step.dependOn(&run.step);
 
-    const tests = b.addExecutable(.{
-        .name = "xitdb-test",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libcpp = true,
-        }),
-    });
-    tests.root_module.addCSourceFiles(.{
-        .files = &.{"test.cpp"},
-        .flags = &.{ "-std=c++17", "-Wall", "-Wextra" },
-    });
-    tests.root_module.addIncludePath(b.path("include"));
-    tests.root_module.linkLibrary(lib);
+    const test_step = b.step("test", "Run the tests in test.cpp, test-api.cpp and test-readme.cpp, and the examples");
 
-    const test_step = b.step("test", "Run the tests in test.cpp, and the examples");
-    test_step.dependOn(&b.addRunArtifact(tests).step);
+    // test.cpp covers the low-level bindings, test-api.cpp the high-level API,
+    // and test-readme.cpp the examples in README.md and README-LOWLEVEL.md
+    for ([_][]const u8{ "test", "test-api", "test-readme" }) |name| {
+        const tests = b.addExecutable(.{
+            .name = b.fmt("xitdb-{s}", .{name}),
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+                .link_libcpp = true,
+            }),
+        });
+        tests.root_module.addCSourceFiles(.{
+            .files = &.{b.fmt("{s}.cpp", .{name})},
+            .flags = &.{ "-std=c++17", "-Wall", "-Wextra" },
+        });
+        tests.root_module.addIncludePath(b.path("include"));
+        tests.root_module.linkLibrary(lib);
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 
     // examples/NAME.cpp, each run by `zig build NAME`. `zig build examples`
     // installs them all, and `zig build test` runs them, to catch breakage.
+    // ledger.cpp (the low-level API) and ledger-api.cpp (the high-level one)
+    // are the same program, so both must print examples/ledger.expected.txt.
     const examples_step = b.step("examples", "Build the programs in examples/");
-    for ([_][]const u8{"ledger"}) |name| {
+    const ledger_expected = @embedFile("examples/ledger.expected.txt");
+    for ([_][]const u8{ "ledger", "ledger-api" }) |name| {
         const example = b.addExecutable(.{
             .name = name,
             .root_module = b.createModule(.{
@@ -109,6 +117,7 @@ pub fn build(b: *std.Build) void {
 
         const test_example = b.addRunArtifact(example);
         test_example.expectExitCode(0);
+        if (std.mem.startsWith(u8, name, "ledger")) test_example.expectStdOutEqual(ledger_expected);
         test_step.dependOn(&test_example.step);
     }
 }
