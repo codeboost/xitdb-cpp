@@ -15,7 +15,6 @@
         "include",
         "main.cpp",
         "test.cpp",
-        "examples",
         "CMakeLists.txt",
         "README.md",
     },

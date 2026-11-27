@@ -35,12 +35,9 @@ compaction, and in-memory databases. [test.cpp](test.cpp) also shows cursor-scop
 
 ## Examples
 
-Complete programs, in [examples](examples). Each one is a CMake project of its own that
-links against `xitdb` the way yours would, and is also built by `zig build`.
-
-| | |
-| --- | --- |
-| [snap](examples/snap) | Snapshots of a directory tree, with cheap history and fast diffs. Shows structural sharing, reading old values lazily, and cloning. `zig build snap -- take .` |
+[snap](../snap), a separate project next to this one, is a complete program built on these
+bindings: snapshots of a directory tree, with cheap history and fast diffs. It shows
+structural sharing, reading old values lazily, and cloning.
 
 ## Building
 
@@ -65,7 +62,7 @@ zig build run    # build and run main.cpp
 ```
 
 ```bash
-zig build test   # run the tests in test.cpp, and those of the examples
+zig build test   # run the tests in test.cpp
 ```
 
 That compiles the C++ with the clang that is bundled with Zig. To use your own toolchain
