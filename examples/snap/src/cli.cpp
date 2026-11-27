@@ -9,11 +9,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 
 #if defined(__APPLE__) || defined(__unix__)
 #include <sys/ioctl.h>
 #include <unistd.h>
 #endif
+
+namespace fs = std::filesystem;
 
 namespace snap {
 
@@ -23,12 +26,17 @@ const char *const usage =
     "  take [--full-hash | --no-hash] [--jobs N] [DIR]\n"
     "                       snapshot DIR (default: current directory) and\n"
     "                       summarize what changed since its previous snapshot.\n"
-    "                       Files over 64 MiB get a sampled hash of 64 KiB from\n"
+    "                       Files over 16 MiB get a sampled hash of 64 KiB from\n"
     "                       every 10 MiB, unless --full-hash. --no-hash records\n"
-    "                       only sizes and mtimes. N files (default 4) are\n"
+    "                       only sizes and mtimes. N files (default 8) are\n"
     "                       hashed at a time.\n"
     "  list                 list snapshots\n"
-    "  ls [--at ID] [PATH]  list PATH inside snapshot ID (default: latest, root)\n"
+    "  ls                   list the directories that have snapshots, and the\n"
+    "                       latest snapshot of each\n"
+    "  ls PATH              list PATH, a directory or file on disk, in the\n"
+    "                       latest snapshot of a directory that holds it\n"
+    "  ls --at ID [PATH]    list PATH inside snapshot ID (default: its root)\n"
+    "  ls --root DIR [PATH] list PATH inside the latest snapshot of DIR\n"
     "  diff ID ID           compare two snapshots\n"
     "\n"
     "The database defaults to $SNAP_DB, then ~/.snap-cpp.xdb.";
@@ -38,6 +46,7 @@ namespace {
 struct Options {
     std::optional<std::string> db;
     std::optional<std::string> at;
+    std::optional<std::string> root;
     bool fullHash = false;
     bool noHash = false;
     std::optional<std::string> jobs;
@@ -52,6 +61,8 @@ Options parseArgs(const std::vector<std::string> &args) {
             options.db = args[++i];
         } else if (args[i] == "--at" && hasValue) {
             options.at = args[++i];
+        } else if (args[i] == "--root" && hasValue) {
+            options.root = args[++i];
         } else if (args[i] == "--full-hash") {
             options.fullHash = true;
         } else if (args[i] == "--no-hash") {
@@ -133,6 +144,15 @@ std::optional<Snapshot> selectSnapshot(Store &store, const std::optional<std::st
     return std::move(all.back());
 }
 
+/// `dir` the way take() records a snapshot's root: absolute, without
+/// symbolic links or a trailing slash. `dir` need not exist, as the drive
+/// it was on may not be mounted.
+std::string rootPath(const std::string &dir) {
+    fs::path path = fs::absolute(dir).lexically_normal();
+    if (!path.has_filename() && path != path.root_path()) path = path.parent_path();
+    return fs::weakly_canonical(path).string();
+}
+
 /// The width of the terminal on stderr, or 80 when it can't be told.
 size_t terminalWidth() {
 #if defined(__APPLE__) || defined(__unix__)
@@ -211,15 +231,69 @@ std::string entryLine(const std::string &name, const xitdb::ReadCursor &node) {
     return columns + name;
 }
 
-int lsCommand(Store &store, const std::vector<std::string> &params, const std::optional<std::string> &at,
-              std::ostream &out, std::ostream &err) {
-    const std::string path = params.empty() ? "" : params[0];
+/// `path` relative to directory `root`, both absolute: "" for `root`
+/// itself, or nothing when `path` isn't inside it.
+std::optional<std::string> pathInside(const std::string &root, const std::string &path) {
+    if (path == root) return "";
+    if (root.empty() || path.compare(0, root.size(), root) != 0) return std::nullopt;
+    if (root.back() == '/') return path.substr(root.size());
+    if (path.size() > root.size() && path[root.size()] == '/') return path.substr(root.size() + 1);
+    return std::nullopt;
+}
 
-    const auto snapshot = selectSnapshot(store, at);
-    if (!snapshot) {
-        err << "No snapshot " << at.value_or("yet") << "\n";
+/// The directories that have snapshots, each with its latest one.
+int listRoots(Store &store, std::ostream &out, std::ostream &err) {
+    const std::vector<Snapshot> latest = store.latestSnapshots();
+    if (latest.empty()) {
+        err << "No snapshot yet\n";
         return 1;
     }
+    for (const Snapshot &snapshot : latest) {
+        const bool slash = !snapshot.root.empty() && snapshot.root.back() == '/';
+        out << snapshot.id << "  " << formatTime(snapshot.takenAt) << "  " << snapshot.root << (slash ? "" : "/") << "\n";
+    }
+    return 0;
+}
+
+int lsCommand(Store &store, const std::vector<std::string> &params, const std::optional<std::string> &at,
+              const std::optional<std::string> &root, std::ostream &out, std::ostream &err) {
+    // the path inside the snapshot
+    std::string path = params.empty() ? "" : params[0];
+
+    std::optional<Snapshot> snapshot;
+    if (root) {
+        const std::string rootDir = rootPath(*root);
+        snapshot = store.latestSnapshot(rootDir);
+        if (!snapshot) {
+            err << "No snapshot of " << rootDir << "\n";
+            return 1;
+        }
+    } else if (at) {
+        snapshot = selectSnapshot(store, at);
+        if (!snapshot) {
+            err << "No snapshot " << *at << "\n";
+            return 1;
+        }
+    } else if (params.empty()) {
+        return listRoots(store, out, err);
+    } else {
+        // a path on disk, in the latest snapshot of the innermost directory
+        // that has it
+        const std::string target = rootPath(params[0]);
+        for (Snapshot &candidate : store.latestSnapshots()) {
+            const auto inside = pathInside(candidate.root, target);
+            if (!inside || (snapshot && snapshot->root.size() >= candidate.root.size())) continue;
+            path = *inside;
+            snapshot = std::move(candidate);
+        }
+        if (!snapshot) {
+            err << "No snapshot of " << target << "\n";
+            return 1;
+        }
+    }
+    // a database can hold snapshots of several directories, so say which
+    out << "Snapshot " << snapshot->id << " of " << snapshot->root << "\n";
+
     const auto node = nodeAt(snapshot->tree, path);
     if (!node) {
         err << "No such path: " << path << "\n";
@@ -419,7 +493,8 @@ int run(const std::vector<std::string> &args, std::ostream &out, std::ostream &e
     if (options.jobs) jobs = parseId(*options.jobs);
     if (jobs) scanOptions.jobs = static_cast<unsigned>(std::min<uint64_t>(*jobs, 256));
     const bool badJobs = options.jobs && (!jobs || *jobs == 0);
-    if (!known || (command == "diff" && params.size() != 2) || badJobs || (options.fullHash && options.noHash)) {
+    if (!known || (command == "diff" && params.size() != 2) || badJobs || (options.fullHash && options.noHash) ||
+        (options.at && options.root)) {
         err << usage << "\n";
         return 2;
     }
@@ -431,7 +506,7 @@ int run(const std::vector<std::string> &args, std::ostream &out, std::ostream &e
         Store store(db, command == "take" ? Store::Mode::ReadWrite : Store::Mode::ReadOnly);
         if (command == "take") return takeCommand(store, params, scanOptions, now, out, err, progress);
         if (command == "list") return listCommand(store, out);
-        if (command == "ls") return lsCommand(store, params, options.at, out, err);
+        if (command == "ls") return lsCommand(store, params, options.at, options.root, out, err);
         return diffCommand(store, params[0], params[1], out, err);
     } catch (const xitdb::Error &error) {
         err << "xitdb error: " << error.what() << " (database: " << db << ")\n";

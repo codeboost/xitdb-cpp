@@ -56,6 +56,14 @@ public:
 
     std::optional<Snapshot> snapshot(uint64_t id);
 
+    /// The most recent snapshot whose root is `root`, an absolute path as
+    /// take() records it.
+    std::optional<Snapshot> latestSnapshot(const std::string &root);
+
+    /// The latest snapshot of each directory that has any, ordered by the
+    /// directory's path.
+    std::vector<Snapshot> latestSnapshots();
+
     /// The most recent snapshot before `id` that has the same root as
     /// snapshot `id`.
     std::optional<Snapshot> previousSnapshot(uint64_t id);

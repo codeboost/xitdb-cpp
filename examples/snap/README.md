@@ -48,12 +48,17 @@ snap [--db FILE] COMMAND [ARGS]
   take [--full-hash | --no-hash] [--jobs N] [DIR]
                        snapshot DIR (default: current directory) and
                        summarize what changed since its previous snapshot.
-                       Files over 64 MiB get a sampled hash of 64 KiB from
+                       Files over 16 MiB get a sampled hash of 64 KiB from
                        every 10 MiB, unless --full-hash. --no-hash records
-                       only sizes and mtimes. N files (default 4) are
+                       only sizes and mtimes. N files (default 8) are
                        hashed at a time.
   list                 list snapshots
-  ls [--at ID] [PATH]  list PATH inside snapshot ID (default: latest, root)
+  ls                   list the directories that have snapshots, and the
+                       latest snapshot of each
+  ls PATH              list PATH, a directory or file on disk, in the
+                       latest snapshot of a directory that holds it
+  ls --at ID [PATH]    list PATH inside snapshot ID (default: its root)
+  ls --root DIR [PATH] list PATH inside the latest snapshot of DIR
   diff ID ID           compare two snapshots
 ```
 
@@ -91,9 +96,11 @@ D  xitdb/snapshot.clj
 3 changes. Compared 2 directories, skipped 10 shared subtrees.
 
 $ snap ls --at 0 xitdb/snapshot.clj
+Snapshot 0 of /…/demo/src
        847  2026-09-15T08:41:39.931Z  xitdb/snapshot.clj
 
-$ snap ls xitdb/util
+$ snap ls src/xitdb/util
+Snapshot 2 of /…/demo/src
       5280  2026-09-21T10:03:04.724Z  collection.clj
      18968  2026-09-21T10:03:04.724Z  conversion.clj
       ...
@@ -102,6 +109,21 @@ $ snap ls xitdb/util
 Only the directory containing the changes was compared. The unchanged files in it, and the
 untouched `util/` directory, were skipped by comparing pointers. The deleted file is still
 readable from snapshot 0.
+
+One database can hold snapshots of several directories, such as several drives. `ls`
+on its own lists them, with the latest snapshot of each:
+
+```
+$ snap ls
+5  2026-11-25T22:05:42.295Z  /Volumes/T7 Shield/
+4  2026-11-25T22:05:17.369Z  /Volumes/T9/
+```
+
+`ls PATH` takes a path on disk, like `take`, and lists it from the latest snapshot of the
+directory that holds it: `snap ls /Volumes/T9/GoPro2026`. The drive needn't be mounted.
+With `--at ID` or `--root DIR`, PATH is a path inside that snapshot, or inside the latest
+snapshot of DIR, as in `snap ls --at 0 xitdb/snapshot.clj` above. `ls` always starts by
+saying which snapshot it lists, and of which directory.
 
 It scales the way you'd hope. A first snapshot of 2,000 files (460 MB) takes 1.4 seconds,
 nearly all of it hashing, and makes a 1.1 MB database. The next one takes 70 milliseconds
@@ -124,8 +146,9 @@ better than 7.7 with up to 32. While it lists, the progress line says
 ### Large files
 
 Hashing every byte of a drive full of video means reading all of it, so by default a file
-over 64 MiB gets a sampled hash instead: SHA-1 over its size, 64 KiB from every 10 MiB, and
-its last 64 KiB, where formats like mp4 keep their index. That reads about 0.6% of the file.
+over 16 MiB gets a sampled hash instead: SHA-1 over its size, 64 KiB from every 10 MiB, and
+its last 64 KiB, where formats like mp4 keep their index. That reads about 0.6% of a large
+file, and no more than 1.3% of any.
 A re-encode, trim or re-export almost always changes the size or a sampled block, but an
 in-place change between the samples goes unnoticed, and so does corruption there. When
 that matters, `take --full-hash` hashes every byte. It also replaces the sampled hashes
@@ -148,8 +171,20 @@ On 20,000 small files in 200 directories, a first `take` takes:
 | default | 1.6 s | 0.59 s |
 | `--no-hash` | 0.61 s | 0.13 s |
 
-Files are hashed 4 at a time (`--jobs N`), which keeps an SSD busy. On a spinning disk, parallel
-reads of large files compete for the head, so `--jobs 1` can be faster there.
+Files are hashed 8 at a time (`--jobs N`), from anywhere in the tree, rather than a directory
+at a time: most directories hold few files, which leaves little to do at once. On the exFAT
+SSD above, where opening a file takes a round trip to the drive, small files in directories
+of 17 or more were read at 2,100 a second one at a time, 11,700 with 8, and no faster with
+16; in directories of up to 4, at 1,100 and 2,600. Files of a few MiB were read at 340 to
+740 MB/s, depending on where they are, whatever the number.
+
+Files of up to 64 KiB are hashed while larger ones are being read, rather than in their
+turn, because opening them fits in between the reads: on that drive, 4,000 small files and
+1 GB of files of a few MiB took 0.30 and 3.22 seconds apart, and 3.28 at the same time. A
+quarter of the jobs read the larger files meanwhile.
+
+On a spinning disk, parallel reads of large files compete for the head, so `--jobs 1` can
+be faster there.
 
 A `take` that lasts more than half a second shows its progress on stderr, when stderr is a
 terminal: one line, redrawn four times a second, such as
@@ -209,8 +244,8 @@ The three source files map onto the three properties above:
   change is represented by the slot where the previous snapshot stored it. A file whose
   size and mtime are unchanged becomes such a `StoredNode` without being read again (like
   git's index), unless it has a sampled hash and a full one is wanted, and so does a
-  directory whose every child did. The files of a directory that do need hashing are
-  hashed in parallel.
+  directory whose every child did. The files that do need hashing are collected from the
+  whole tree and hashed in parallel, before any directory's node is built.
 
   [`write`](src/tree.cpp) then stores that tree, and this is the whole trick behind the 722
   bytes: writing a slot stores a pointer, not a copy. A directory with changes inside it is

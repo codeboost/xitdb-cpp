@@ -5,6 +5,7 @@
 
 #include <array>
 #include <chrono>
+#include <map>
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -101,6 +102,22 @@ std::optional<Snapshot> Store::snapshot(uint64_t id) {
     const auto all = list();
     if (!all || id >= all->count()) return std::nullopt;
     return readSnapshot(id, *all->getCursor(static_cast<int64_t>(id)));
+}
+
+std::optional<Snapshot> Store::latestSnapshot(const std::string &root) {
+    const auto all = list();
+    return all ? latestForRoot(*all, root, all->count()) : std::nullopt;
+}
+
+std::vector<Snapshot> Store::latestSnapshots() {
+    std::map<std::string, Snapshot> byRoot;
+    for (Snapshot &snapshot : snapshots()) {
+        std::string root = snapshot.root;
+        byRoot.insert_or_assign(std::move(root), std::move(snapshot));
+    }
+    std::vector<Snapshot> result;
+    for (auto &[root, snapshot] : byRoot) result.push_back(std::move(snapshot));
+    return result;
 }
 
 std::optional<Snapshot> Store::previousSnapshot(uint64_t id) {

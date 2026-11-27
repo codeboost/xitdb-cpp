@@ -411,7 +411,16 @@ static void testScanGivesTheSameTreeWithAnyNumberOfJobs() {
         options.jobs = jobs;
         options.listJobs = jobs;
         options.skipped = &skipped;
-        return trees.store(scan(dir.path, std::nullopt, options));
+        // small files and the others are hashed from two queues: this
+        // puts f3 to f11, of 120 bytes and more, in the second one
+        options.smallUpTo = 100;
+        ScanProgress progress;
+        options.progress = &progress;
+        const xitdb::ReadCursor tree = trees.store(scan(dir.path, std::nullopt, options));
+        // every file but the unreadable one, whichever queue it was in
+        CHECK_EQ(progress.counts().hashed, 30u);
+        CHECK_EQ(progress.counts().files, 31u);
+        return tree;
     };
     std::vector<Skipped> skippedOne;
     const xitdb::ReadCursor one = scanWith(1, skippedOne);
@@ -654,30 +663,121 @@ static void testTakeThenListShowsTheSnapshot() {
 static void testLsListsADirectoryInsideASnapshot() {
     TempDir work;
     const fs::path treeDir = work.path / "tree";
+    const std::string tree = treeDir.string();
     const std::string db = (work.path / "snap.xdb").string();
     writeFile(treeDir / "a.txt", "hello", 1700000000000);
     writeFile(treeDir / "sub/b.txt", "world!", 1700000001000);
 
     CHECK_RUN(run({"--db", db, "ls"}), 1, "No snapshot yet\n");
-    run({"--db", db, "take", treeDir.string()}, t0);
+    run({"--db", db, "take", tree}, t0);
     writeFile(treeDir / "sub/c.txt", "hello, world", 1700000002123);
-    run({"--db", db, "take", treeDir.string()}, t1);
+    run({"--db", db, "take", tree}, t1);
 
-    // defaults to the root of the latest snapshot
-    CHECK_RUN(run({"--db", db, "ls"}), 0,
-              "         5  2023-11-14T22:13:20.000Z  a.txt\n"
-              "         -                            sub/\n");
-    CHECK_RUN(run({"--db", db, "ls", "sub"}), 0,
-              "         6  2023-11-14T22:13:21.000Z  b.txt\n"
-              "        12  2023-11-14T22:13:22.123Z  c.txt\n");
-    // --at selects an older snapshot
-    CHECK_RUN(run({"--db", db, "ls", "--at", "0", "sub"}), 0, "         6  2023-11-14T22:13:21.000Z  b.txt\n");
+    // a path on disk is listed from the latest snapshot that has it, after
+    // a line that says which snapshot, and of which directory
+    const std::string latest = "Snapshot 1 of " + tree + "\n";
+    CHECK_RUN(run({"--db", db, "ls", tree}), 0,
+              latest + "         5  2023-11-14T22:13:20.000Z  a.txt\n"
+                       "         -                            sub/\n");
+    CHECK_RUN(run({"--db", db, "ls", tree + "/sub"}), 0,
+              latest + "         6  2023-11-14T22:13:21.000Z  b.txt\n"
+                       "        12  2023-11-14T22:13:22.123Z  c.txt\n");
+    // --at selects an older snapshot, and a path inside it
+    CHECK_RUN(run({"--db", db, "ls", "--at", "0", "sub"}), 0,
+              "Snapshot 0 of " + tree + "\n         6  2023-11-14T22:13:21.000Z  b.txt\n");
+    CHECK_RUN(run({"--db", db, "ls", "--at", "0"}), 0,
+              "Snapshot 0 of " + tree +
+                  "\n"
+                  "         5  2023-11-14T22:13:20.000Z  a.txt\n"
+                  "         -                            sub/\n");
     // a file is listed by itself
-    CHECK_RUN(run({"--db", db, "ls", "sub/b.txt"}), 0, "         6  2023-11-14T22:13:21.000Z  sub/b.txt\n");
+    CHECK_RUN(run({"--db", db, "ls", tree + "/sub/b.txt"}), 0, latest + "         6  2023-11-14T22:13:21.000Z  sub/b.txt\n");
     // a missing path or snapshot is an error
-    CHECK_RUN(run({"--db", db, "ls", "sub/nope.txt"}), 1, "No such path: sub/nope.txt\n");
+    CHECK_RUN(run({"--db", db, "ls", tree + "/sub/nope.txt"}), 1, latest + "No such path: sub/nope.txt\n");
+    CHECK_RUN(run({"--db", db, "ls", work.path.string()}), 1, "No snapshot of " + work.path.string() + "\n");
+    CHECK_RUN(run({"--db", db, "ls", tree + "2"}), 1, "No snapshot of " + tree + "2\n");
     CHECK_RUN(run({"--db", db, "ls", "--at", "7"}), 1, "No snapshot 7\n");
     CHECK_RUN(run({"--db", db, "ls", "--at", "latest"}), 1, "No snapshot latest\n");
+}
+
+static void testLsWithoutAPathListsTheSnapshottedDirectories() {
+    TempDir work;
+    const fs::path a = work.path / "a";
+    const fs::path b = work.path / "b";
+    const fs::path inner = a / "inner";
+    const std::string db = (work.path / "snap.xdb").string();
+    writeFile(a / "a.txt", "hello", 1700000000000);
+    writeFile(inner / "i.txt", "inside", 1700000001000);
+    writeFile(b / "b.txt", "world!", 1700000001000);
+    run({"--db", db, "take", b.string()}, t0);
+    run({"--db", db, "take", a.string()}, t0);
+    run({"--db", db, "take", inner.string()}, t0);
+    run({"--db", db, "take", b.string()}, t1);
+
+    // each directory once, in order, with its latest snapshot
+    CHECK_RUN(run({"--db", db, "ls"}), 0,
+              "1  2026-09-15T10:00:00.000Z  " + a.string() +
+                  "/\n"
+                  "2  2026-09-15T10:00:00.000Z  " +
+                  inner.string() +
+                  "/\n"
+                  "3  2026-09-15T11:30:00.000Z  " +
+                  b.string() + "/\n");
+
+    // a path in two snapshotted directories comes from the innermost one
+    CHECK_RUN(run({"--db", db, "ls", inner.string()}), 0,
+              "Snapshot 2 of " + inner.string() + "\n         6  2023-11-14T22:13:21.000Z  i.txt\n");
+    CHECK_RUN(run({"--db", db, "ls", a.string()}), 0,
+              "Snapshot 1 of " + a.string() +
+                  "\n"
+                  "         5  2023-11-14T22:13:20.000Z  a.txt\n"
+                  "         -                            inner/\n");
+
+    // a relative path is relative to the current directory, as for take
+    const fs::path cwd = fs::current_path();
+    fs::current_path(work.path);
+    const Result relative = run({"--db", db, "ls", "b"});
+    fs::current_path(cwd);
+    CHECK_EQ(relative.output, "Snapshot 3 of " + b.string() + "\n         6  2023-11-14T22:13:21.000Z  b.txt\n");
+
+    // and a directory that's gone, like an unmounted drive, is still listed
+    fs::remove_all(b);
+    CHECK_RUN(run({"--db", db, "ls", (b / "b.txt").string()}), 0,
+              "Snapshot 3 of " + b.string() + "\n         6  2023-11-14T22:13:21.000Z  b.txt\n");
+}
+
+static void testLsRootSelectsTheLatestSnapshotOfADirectory() {
+    TempDir work;
+    const fs::path a = work.path / "a";
+    const fs::path b = work.path / "b";
+    const std::string db = (work.path / "snap.xdb").string();
+    writeFile(a / "a.txt", "hello", 1700000000000);
+    writeFile(b / "b.txt", "world!", 1700000001000);
+    run({"--db", db, "take", a.string()}, t0);
+    run({"--db", db, "take", b.string()}, t0);
+    writeFile(a / "a2.txt", "again", 1700000002000);
+    run({"--db", db, "take", a.string()}, t1);
+    run({"--db", db, "take", b.string()}, t1);
+
+    const std::string latestOfA = "Snapshot 2 of " + a.string() +
+                                  "\n"
+                                  "         5  2023-11-14T22:13:20.000Z  a.txt\n"
+                                  "         5  2023-11-14T22:13:22.000Z  a2.txt\n";
+    CHECK_RUN(run({"--db", db, "ls", "--root", a.string()}), 0, latestOfA);
+    // the same directory, written another way
+    CHECK_RUN(run({"--db", db, "ls", "--root", a.string() + "/"}), 0, latestOfA);
+    CHECK_RUN(run({"--db", db, "ls", "--root", (b / ".." / "a").string()}), 0, latestOfA);
+    // with a path inside it
+    CHECK_RUN(run({"--db", db, "ls", "--root", a.string(), "a.txt"}), 0,
+              "Snapshot 2 of " + a.string() + "\n         5  2023-11-14T22:13:20.000Z  a.txt\n");
+    // a directory that's gone, like an unmounted drive, still has its snapshots
+    fs::remove_all(b);
+    CHECK_RUN(run({"--db", db, "ls", "--root", b.string()}), 0,
+              "Snapshot 3 of " + b.string() + "\n         6  2023-11-14T22:13:21.000Z  b.txt\n");
+    // one that was never snapshotted is an error
+    CHECK_RUN(run({"--db", db, "ls", "--root", work.path.string()}), 1, "No snapshot of " + work.path.string() + "\n");
+    // --root and --at both choose a snapshot, so they don't go together
+    CHECK_RUN(run({"--db", db, "ls", "--root", a.string(), "--at", "0"}), 2, std::string(usage) + "\n");
 }
 
 static void writeThreeFiles(const fs::path &treeDir) {
@@ -777,7 +877,8 @@ static void testTakeSummarizesChangesSinceThePreviousSnapshotOfTheSameDirectory(
                   "Since snapshot 1: no changes. "
                   "Compared 0 directories, skipped 1 shared subtree.\n");
     // and the first snapshot still has the file that was deleted since
-    CHECK_RUN(run({"--db", db, "ls", "--at", "0", "a.txt"}), 0, "         5  2023-11-14T22:13:20.000Z  a.txt\n");
+    CHECK_RUN(run({"--db", db, "ls", "--at", "0", "a.txt"}), 0,
+              "Snapshot 0 of " + treeDir.string() + "\n         5  2023-11-14T22:13:20.000Z  a.txt\n");
 }
 
 static void testTakeReportsWhatItSkipped() {
@@ -790,7 +891,7 @@ static void testTakeReportsWhatItSkipped() {
 
     CHECK_RUN(run({"--db", db, "take", treeDir}, t0), 0,
               "Snapshot 0 of " + treeDir + "\nSkipped " + treeDir + "/locked: Permission denied\n");
-    CHECK_RUN(run({"--db", db, "ls"}), 0, run({"--db", db, "ls", "a.txt"}).output);
+    CHECK_RUN(run({"--db", db, "ls", treeDir}), 0, run({"--db", db, "ls", treeDir + "/a.txt"}).output);
 }
 
 static void testTakeAcceptsHashingOptions() {
@@ -1111,6 +1212,8 @@ int main() {
 
         testTakeThenListShowsTheSnapshot();
         testLsListsADirectoryInsideASnapshot();
+        testLsWithoutAPathListsTheSnapshottedDirectories();
+        testLsRootSelectsTheLatestSnapshotOfADirectory();
         testDiffPrintsChangesAndASummaryOfTheComparison();
         testAnUnknownOrIncompleteCommandPrintsUsage();
         testTakeOfAMissingDirectoryIsAnError();

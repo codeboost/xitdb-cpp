@@ -180,13 +180,21 @@ struct ScanOptions {
     /// `sampleSize`. A large video then costs a fraction of a percent of
     /// its size to hash, but a change that falls between the samples and
     /// keeps the size goes unnoticed, as does corruption there.
-    uint64_t sampleAbove = 64 << 20;
+    uint64_t sampleAbove = 16 << 20;
     uint64_t sampleEvery = 10 << 20;
     uint64_t sampleSize = 64 << 10;
     Hashing hashing = Hashing::Sampled;
 
-    /// How many files to hash at the same time, within a directory.
-    unsigned jobs = 4;
+    /// How many files to hash at the same time, from anywhere in the tree.
+    /// On an exFAT SSD over USB, 8 got through small files 2 to 6 times as
+    /// fast as 1, and 16 no faster. Files of a few MiB were read as fast
+    /// with 2.
+    unsigned jobs = 8;
+    /// Files up to this size are hashed while larger ones are being read,
+    /// rather than in their turn: opening them is what takes time, and
+    /// that fits in between the reads. A quarter of the jobs read the
+    /// larger files meanwhile.
+    uint64_t smallUpTo = 64 << 10;
 
     /// How many directories to list at the same time. On an exFAT drive
     /// over USB, 2 listed twice as fast as 1, and more about the same.

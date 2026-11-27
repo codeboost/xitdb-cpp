@@ -17,12 +17,15 @@
 #include <system_error>
 #include <thread>
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__unix__)
 #include <fcntl.h>
+#include <unistd.h>
+#endif
+
+#if defined(__APPLE__)
 #include <sys/attr.h>
 #include <sys/stat.h>
 #include <sys/vnode.h>
-#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -52,20 +55,108 @@ std::error_code lastError() {
 /// that made hashing many small files about 60 times slower.
 std::unique_ptr<char[]> uninitialized(size_t size) { return std::unique_ptr<char[]>(new char[size]); }
 
-/// Reads exactly `len` bytes at `offset` into `buffer`.
-bool readAt(std::ifstream &in, uint64_t offset, char *buffer, size_t len, std::error_code &ec) {
-    errno = 0;
-    in.seekg(static_cast<std::streamoff>(offset));
-    in.read(buffer, static_cast<std::streamsize>(len));
-    if (in.gcount() == static_cast<std::streamsize>(len)) return true;
-    // a file that got shorter since its size was read is as good as unreadable
-    ec = in.bad() ? lastError() : std::make_error_code(std::errc::io_error);
-    return false;
-}
+#if defined(__APPLE__) || defined(__unix__)
+
+/// A file open for reading, with read() and pread(). An ifstream reads
+/// through its own 4 KiB buffer and stdio's, which on an exFAT SSD over USB
+/// hashed files of a few MiB 13% slower, and 4 KiB ones at a third of the
+/// rate (measured on different parts of the same tree).
+class Input {
+public:
+    Input(const fs::path &path, std::error_code &ec) {
+        errno = 0;
+        fd_ = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) ec = lastError();
+    }
+    ~Input() {
+        if (fd_ >= 0) close(fd_);
+    }
+    Input(const Input &) = delete;
+    Input &operator=(const Input &) = delete;
+
+    /// Reads up to `len` of the bytes that follow the last read. Returns
+    /// how many, which is 0 at the end of the file, and on failure, with
+    /// `ec` set.
+    size_t read(char *buffer, size_t len, std::error_code &ec) {
+        while (true) {
+            errno = 0;
+            const ssize_t n = ::read(fd_, buffer, len);
+            if (n >= 0) return static_cast<size_t>(n);
+            if (errno == EINTR) continue;
+            ec = lastError();
+            return 0;
+        }
+    }
+
+    /// Reads exactly `len` bytes at `offset` into `buffer`.
+    bool readAt(uint64_t offset, char *buffer, size_t len, std::error_code &ec) {
+        size_t done = 0;
+        while (done < len) {
+            errno = 0;
+            const ssize_t n = pread(fd_, buffer + done, len - done, static_cast<off_t>(offset + done));
+            if (n > 0) {
+                done += static_cast<size_t>(n);
+            } else if (n == 0) {
+                // a file that got shorter since its size was read is as good
+                // as unreadable
+                ec = std::make_error_code(std::errc::io_error);
+                return false;
+            } else if (errno != EINTR) {
+                ec = lastError();
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    int fd_ = -1;
+};
+
+#else
+
+/// A file open for reading.
+class Input {
+public:
+    Input(const fs::path &path, std::error_code &ec) {
+        errno = 0;
+        in_.open(path, std::ios::binary);
+        if (!in_) ec = lastError();
+    }
+
+    /// Reads up to `len` of the bytes that follow the last read. Returns
+    /// how many, which is 0 at the end of the file, and on failure, with
+    /// `ec` set.
+    size_t read(char *buffer, size_t len, std::error_code &ec) {
+        errno = 0;
+        in_.read(buffer, static_cast<std::streamsize>(len));
+        if (in_.bad()) {
+            ec = lastError();
+            return 0;
+        }
+        return static_cast<size_t>(in_.gcount());
+    }
+
+    /// Reads exactly `len` bytes at `offset` into `buffer`.
+    bool readAt(uint64_t offset, char *buffer, size_t len, std::error_code &ec) {
+        errno = 0;
+        in_.seekg(static_cast<std::streamoff>(offset));
+        in_.read(buffer, static_cast<std::streamsize>(len));
+        if (in_.gcount() == static_cast<std::streamsize>(len)) return true;
+        // a file that got shorter since its size was read is as good as unreadable
+        ec = in_.bad() ? lastError() : std::make_error_code(std::errc::io_error);
+        return false;
+    }
+
+private:
+    std::ifstream in_;
+};
+
+#endif
 
 /// See ScanOptions. Hashing the size too means that two files of different
 /// sizes don't get the same hash just because their samples match.
-std::optional<Digest> hashSamples(std::ifstream &in, uint64_t size, const ScanOptions &options, std::error_code &ec) {
+std::optional<Digest> hashSamples(Input &in, uint64_t size, const ScanOptions &options, std::error_code &ec) {
     Sha1 sha1;
     char sizeBytes[8];
     for (int i = 0; i < 8; i++) sizeBytes[i] = static_cast<char>(size >> (56 - 8 * i));
@@ -75,7 +166,7 @@ std::optional<Digest> hashSamples(std::ifstream &in, uint64_t size, const ScanOp
     uint64_t last = 0;
     for (uint64_t offset = 0; offset < size; offset += options.sampleEvery) {
         const size_t len = static_cast<size_t>(std::min(options.sampleSize, size - offset));
-        if (!readAt(in, offset, buffer.get(), len, ec)) return std::nullopt;
+        if (!in.readAt(offset, buffer.get(), len, ec)) return std::nullopt;
         sha1.update(buffer.get(), len);
         if (options.progress) options.progress->addBytes(len);
         last = offset;
@@ -84,7 +175,7 @@ std::optional<Digest> hashSamples(std::ifstream &in, uint64_t size, const ScanOp
     // moov. the last full block is hashed unless the last sample was it,
     // including when that sample was cut short by the end of the file.
     if (size > options.sampleSize && last != size - options.sampleSize) {
-        if (!readAt(in, size - options.sampleSize, buffer.get(), options.sampleSize, ec)) return std::nullopt;
+        if (!in.readAt(size - options.sampleSize, buffer.get(), options.sampleSize, ec)) return std::nullopt;
         sha1.update(buffer.get(), options.sampleSize);
         if (options.progress) options.progress->addBytes(options.sampleSize);
     }
@@ -93,24 +184,25 @@ std::optional<Digest> hashSamples(std::ifstream &in, uint64_t size, const ScanOp
 
 /// `size` is the file's size when it was listed, which only sets the size
 /// of the buffer: the file is read to its end, wherever that is now.
-std::optional<Digest> hashAll(std::ifstream &in, uint64_t size, const ScanOptions &options, std::error_code &ec) {
+std::optional<Digest> hashAll(Input &in, uint64_t size, const ScanOptions &options, std::error_code &ec) {
     Sha1 sha1;
     const size_t capacity = static_cast<size_t>(std::clamp<uint64_t>(size, 4096, 1 << 20));
     const std::unique_ptr<char[]> buffer = uninitialized(capacity);
-    while (in.read(buffer.get(), static_cast<std::streamsize>(capacity)) || in.gcount() > 0) {
-        sha1.update(buffer.get(), static_cast<size_t>(in.gcount()));
+    while (const size_t n = in.read(buffer.get(), capacity, ec)) {
+        sha1.update(buffer.get(), n);
         // per chunk, so that progress moves while a large file is hashed
-        if (options.progress) options.progress->addBytes(static_cast<uint64_t>(in.gcount()));
+        if (options.progress) options.progress->addBytes(n);
     }
-    if (in.bad()) {
-        ec = lastError();
-        return std::nullopt;
-    }
+    if (ec) return std::nullopt;
     return sha1.finish();
 }
 
+struct DirScan;
+
 /// A file whose hash has to be computed.
 struct HashJob {
+    /// Where the file is: entry `child` of `dir`.
+    DirScan *dir;
     size_t child;
     fs::path path;
     FileNode file;
@@ -120,14 +212,9 @@ struct HashJob {
     /// allocate the buffer, makes the file unreadable.
     void run(const ScanOptions &options) noexcept {
         try {
-            errno = 0;
-            std::ifstream in(path, std::ios::binary);
+            Input in(path, ec);
             std::optional<Digest> hash;
-            if (!in) {
-                ec = lastError();
-            } else {
-                hash = file.sampling ? hashSamples(in, file.size, options, ec) : hashAll(in, file.size, options, ec);
-            }
+            if (!ec) hash = file.sampling ? hashSamples(in, file.size, options, ec) : hashAll(in, file.size, options, ec);
             if (hash) {
                 file.hash = hash;
                 if (options.progress) options.progress->addHashed();
@@ -141,26 +228,6 @@ struct HashJob {
         if (options.progress) options.progress->addFile();
     }
 };
-
-/// Runs every job, `jobs` at a time. They are only file reads and hashing,
-/// so they share nothing.
-void runAll(std::vector<HashJob> &work, const ScanOptions &options) {
-    const size_t threads = std::min<size_t>(std::max(options.jobs, 1u), work.size());
-    std::atomic<size_t> next{0};
-    const auto worker = [&] {
-        for (size_t i = next++; i < work.size(); i = next++) work[i].run(options);
-    };
-    std::vector<std::thread> pool;
-    try {
-        pool.reserve(threads);
-        for (size_t i = 1; i < threads; i++) pool.emplace_back(worker);
-    } catch (const std::exception &) {
-        // out of threads (or memory for them): the ones that did start, and
-        // this one, still get through all the jobs
-    }
-    worker();
-    for (std::thread &thread : pool) thread.join();
-}
 
 // listing. a scan first lists the whole tree, several directories at a
 // time, and then goes through the listing. on a drive where each listing
@@ -399,11 +466,36 @@ std::optional<std::string> sampling(const xitdb::ReadHashMap &file) {
     return cursor->readBytes();
 }
 
+// scanning. the scan goes through the listing three times. first it plans:
+// with the previous snapshot, it tells which files are kept, and collects
+// the others, from all over the tree, as jobs. then it hashes those, several
+// at a time. last, it builds each directory's node from what came out.
+//
+// hashing isn't done a directory at a time because most directories hold
+// few files, which leaves little to do at once. on an exFAT SSD over USB,
+// where opening a file takes a round trip to the drive, small files in
+// directories of 17 or more went at 2,100 a second one at a time, and at
+// 11,700 a second 8 at a time. in directories of up to 4, at 1,100 and 2,600.
+
+/// A directory being scanned.
+struct DirScan {
+    fs::path path;
+    /// Its path relative to the scanned directory, for progress.
+    std::string dir;
+    const Listing *listing = nullptr;
+    std::optional<xitdb::ReadSortedMap> prevEntries;
+    // by entry of the listing
+    std::vector<std::optional<Node>> scanned;
+    std::vector<std::error_code> errors;
+    /// Null for files.
+    std::vector<std::unique_ptr<DirScan>> dirs;
+};
+
 /// The file's previous node when it can be kept, its new node when it
 /// isn't hashed, or else the job that hashes it.
-std::variant<StoredNode, FileNode, HashJob> scanFile(size_t index, const fs::path &path, const Listing::Entry &entry,
+std::variant<StoredNode, FileNode, HashJob> scanFile(DirScan &dir, size_t index, const Listing::Entry &entry,
                                                      const OptionalCursor &prev, const ScanOptions &options) {
-    HashJob job{index, path, {}, {}};
+    HashJob job{&dir, index, dir.path / entry.name, {}, {}};
     job.file.size = entry.size;
     job.file.mtime = entry.mtime;
     if (options.hashing == Hashing::Sampled && options.sampleEvery > 0 && options.sampleSize > 0 &&
@@ -428,77 +520,144 @@ std::variant<StoredNode, FileNode, HashJob> scanFile(size_t index, const fs::pat
     return job;
 }
 
-/// `path` is where the directory is, and `dir` its path relative to the
-/// scanned one, for progress.
-Node scanDir(const fs::path &path, const std::string &dir, const Listing &listing, const OptionalCursor &prev,
-             const ScanOptions &options) {
+/// Goes through the listing of the directory at `path` and of those inside
+/// it, and adds the files that have to be hashed to `work`: a directory's
+/// own after those of its subdirectories.
+std::unique_ptr<DirScan> planDir(const fs::path &path, std::string dir, const Listing &listing,
+                                 const OptionalCursor &prev, const ScanOptions &options, std::vector<HashJob> &work) {
     if (options.progress) options.progress->enter(dir);
-    std::optional<xitdb::ReadSortedMap> prevEntries;
-    if (prev && isDir(*prev)) prevEntries.emplace(*prev);
+    auto scan = std::make_unique<DirScan>();
+    scan->path = path;
+    scan->dir = std::move(dir);
+    scan->listing = &listing;
+    if (prev && isDir(*prev)) scan->prevEntries.emplace(*prev);
 
-    // subdirectories are scanned right away. the files that need hashing
-    // are collected and hashed together, in parallel.
     const std::vector<Listing::Entry> &entries = listing.entries;
-    std::vector<std::optional<Node>> scanned(entries.size());
-    std::vector<std::error_code> errors(entries.size());
-    std::vector<HashJob> work;
+    scan->scanned.resize(entries.size());
+    scan->errors.resize(entries.size());
+    scan->dirs.resize(entries.size());
+    std::vector<HashJob> own;
     for (size_t i = 0; i < entries.size(); i++) {
         const Listing::Entry &entry = entries[i];
-        errors[i] = entry.ec;
-        if (errors[i]) {
+        scan->errors[i] = entry.ec;
+        if (entry.ec) {
+            // without somewhere to report it, the scan fails: before it
+            // hashes anything, rather than after
+            if (!options.skipped) throw fs::filesystem_error("Cannot read", path / entry.name, entry.ec);
             // a file that couldn't be listed whole is done with too
             if (!entry.isDir && options.progress) options.progress->addFile();
             continue;
         }
-        const OptionalCursor prevChild = prevEntries ? prevEntries->getCursor(entry.name) : std::nullopt;
+        const OptionalCursor prevChild = scan->prevEntries ? scan->prevEntries->getCursor(entry.name) : std::nullopt;
         if (entry.isDir) {
-            const std::string childDir = dir.empty() ? entry.name : dir + "/" + entry.name;
-            scanned[i] = scanDir(path / entry.name, childDir, *entry.listing, prevChild, options);
+            std::string childDir = scan->dir.empty() ? entry.name : scan->dir + "/" + entry.name;
+            scan->dirs[i] = planDir(path / entry.name, std::move(childDir), *entry.listing, prevChild, options, work);
         } else {
             // a file counts once it's done with, so that the share of the
             // listed files that are done is how far the scan has got. one
             // that has to be hashed is done once it is.
-            auto result = scanFile(i, path / entry.name, entry, prevChild, options);
+            auto result = scanFile(*scan, i, entry, prevChild, options);
             if (auto *stored = std::get_if<StoredNode>(&result)) {
-                scanned[i] = *stored;
+                scan->scanned[i] = *stored;
                 if (options.progress) options.progress->addFile();
             } else if (auto *file = std::get_if<FileNode>(&result)) {
-                scanned[i] = std::move(*file);
+                scan->scanned[i] = std::move(*file);
                 if (options.progress) options.progress->addFile();
             } else {
-                work.push_back(std::move(std::get<HashJob>(result)));
+                own.push_back(std::move(std::get<HashJob>(result)));
             }
         }
     }
-    if (options.progress && !work.empty()) options.progress->show(dir);
-    runAll(work, options);
-    for (HashJob &job : work) {
-        if (job.ec) {
-            errors[job.child] = job.ec;
-        } else {
-            scanned[job.child] = std::move(job.file);
+    for (HashJob &job : own) work.push_back(std::move(job));
+    return scan;
+}
+
+/// Runs every job, `options.jobs` at a time. They are only file reads and
+/// hashing, so they share nothing.
+///
+/// Small files and the others are taken from two queues, each in the order
+/// of the tree, by workers that prefer the small ones, except for a quarter
+/// of them. What a small file costs is a round trip to the drive to open
+/// it, which fits in between the reads of larger files: on an exFAT SSD
+/// over USB, 4,000 small files and 1 GB of files of a few MiB took 0.30 and
+/// 3.22 s apart, and 3.28 s at the same time.
+void runAll(std::vector<HashJob> &work, const ScanOptions &options) {
+    std::vector<HashJob *> small, large;
+    for (HashJob &job : work) (job.file.size <= options.smallUpTo ? small : large).push_back(&job);
+
+    const unsigned jobs = std::max(options.jobs, 1u);
+    // how many workers read large files while there are small ones left.
+    // more of them didn't read from that drive any faster.
+    const unsigned readers = std::max(jobs / 4, 1u);
+    std::mutex mutex;
+    size_t nextSmall = 0, nextLarge = 0;
+    unsigned reading = 0;
+    const DirScan *shown = nullptr;
+
+    const auto worker = [&] {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (true) {
+            const bool moreSmall = nextSmall < small.size(), moreLarge = nextLarge < large.size();
+            const bool takeLarge = moreLarge && (reading < readers || !moreSmall);
+            if (!takeLarge && !moreSmall) return;
+            HashJob &job = takeLarge ? *large[nextLarge++] : *small[nextSmall++];
+            if (takeLarge) reading++;
+            // the directory of the large file being read, where most of the
+            // time goes, or of the small one once those are done with
+            if (options.progress && job.dir != shown && (takeLarge || nextLarge == large.size())) {
+                shown = job.dir;
+                options.progress->show(job.dir->dir);
+            }
+
+            lock.unlock();
+            job.run(options);
+            lock.lock();
+            if (takeLarge) reading--;
         }
+    };
+    std::vector<std::thread> pool;
+    try {
+        const size_t threads = std::min<size_t>(jobs, work.size());
+        pool.reserve(threads);
+        for (size_t i = 1; i < threads; i++) pool.emplace_back(worker);
+    } catch (const std::exception &) {
+        // out of threads (or memory for them): the ones that did start, and
+        // this one, still get through all the jobs
+    }
+    worker();
+    for (std::thread &thread : pool) thread.join();
+}
+
+/// The node of a directory whose files are all hashed.
+Node finishDir(DirScan &scan, const ScanOptions &options) {
+    const std::vector<Listing::Entry> &entries = scan.listing->entries;
+    // subdirectories first, so that what was skipped inside them is
+    // reported before what was skipped here
+    for (size_t i = 0; i < entries.size(); i++) {
+        if (scan.dirs[i]) scan.scanned[i] = finishDir(*scan.dirs[i], options);
     }
 
     DirNode node;
-    if (prevEntries) node.base = prevEntries->slot();
+    if (scan.prevEntries) node.base = scan.prevEntries->slot();
     std::vector<std::string> names;
     for (size_t i = 0; i < entries.size(); i++) {
-        if (errors[i]) {
-            const fs::path childPath = path / entries[i].name;
-            if (!options.skipped) throw fs::filesystem_error("Cannot read", childPath, errors[i]);
+        if (scan.errors[i]) {
+            const fs::path childPath = scan.path / entries[i].name;
+            if (!options.skipped) throw fs::filesystem_error("Cannot read", childPath, scan.errors[i]);
             // left out of `names`, so a previous version is removed below
-            options.skipped->push_back({childPath, errors[i].message()});
+            options.skipped->push_back({childPath, scan.errors[i].message()});
             continue;
         }
         // an unchanged child is already in the base
-        if (!std::holds_alternative<StoredNode>(*scanned[i])) node.puts.push_back({entries[i].name, std::move(*scanned[i])});
+        if (!std::holds_alternative<StoredNode>(*scan.scanned[i])) {
+            node.puts.push_back({entries[i].name, std::move(*scan.scanned[i])});
+        }
         names.push_back(entries[i].name);
     }
 
-    if (prevEntries) {
+    if (scan.prevEntries) {
         // whatever the base has that the directory no longer does
-        for (const xitdb::ReadCursor &entry : prevEntries->iterator()) {
+        for (const xitdb::ReadCursor &entry : scan.prevEntries->iterator()) {
             std::string name = entry.readKeyValuePair().keyCursor.readBytes();
             if (!std::binary_search(names.begin(), names.end(), name)) node.removes.push_back(std::move(name));
         }
@@ -515,7 +674,18 @@ Node scan(const fs::path &dir, const OptionalCursor &prev, const ScanOptions &op
     const std::error_code ec = listTree(dir, listing, options);
     if (options.progress) options.progress->setListing(false);
     if (ec) throw fs::filesystem_error("Cannot read", dir, ec);
-    return scanDir(dir, "", listing, prev, options);
+
+    std::vector<HashJob> work;
+    const std::unique_ptr<DirScan> root = planDir(dir, "", listing, prev, options, work);
+    runAll(work, options);
+    for (HashJob &job : work) {
+        if (job.ec) {
+            job.dir->errors[job.child] = job.ec;
+        } else {
+            job.dir->scanned[job.child] = std::move(job.file);
+        }
+    }
+    return finishDir(*root, options);
 }
 
 void write(xitdb::WriteCursor cursor, const Node &node) {
