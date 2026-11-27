@@ -35,6 +35,12 @@ compaction, and in-memory databases. [test.cpp](test.cpp) also shows cursor-scop
 
 ## Examples
 
+Small programs in [examples](examples). Each one runs on its own and prints what it does.
+
+| | |
+| --- | --- |
+| [ledger](examples/ledger.cpp) | Money transfers between accounts. A transfer that fails leaves no trace, and every past balance can still be read: the history is the audit log. `zig build ledger` |
+
 [snap](../snap), a separate project next to this one, is a complete program built on these
 bindings: snapshots of a directory tree, with cheap history and fast diffs. It shows
 structural sharing, reading old values lazily, and cloning.
@@ -62,7 +68,7 @@ zig build run    # build and run main.cpp
 ```
 
 ```bash
-zig build test   # run the tests in test.cpp
+zig build test   # run the tests in test.cpp, and the examples
 ```
 
 That compiles the C++ with the clang that is bundled with Zig. To use your own toolchain

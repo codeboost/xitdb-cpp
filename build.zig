@@ -81,6 +81,34 @@ pub fn build(b: *std.Build) void {
     tests.root_module.addIncludePath(b.path("include"));
     tests.root_module.linkLibrary(lib);
 
-    const test_step = b.step("test", "Run the tests in test.cpp");
+    const test_step = b.step("test", "Run the tests in test.cpp, and the examples");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    // examples/NAME.cpp, each run by `zig build NAME`. `zig build examples`
+    // installs them all, and `zig build test` runs them, to catch breakage.
+    const examples_step = b.step("examples", "Build the programs in examples/");
+    for ([_][]const u8{"ledger"}) |name| {
+        const example = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+                .link_libcpp = true,
+            }),
+        });
+        example.root_module.addCSourceFiles(.{
+            .files = &.{b.fmt("examples/{s}.cpp", .{name})},
+            .flags = &.{ "-std=c++17", "-Wall", "-Wextra" },
+        });
+        example.root_module.addIncludePath(b.path("include"));
+        example.root_module.linkLibrary(lib);
+        examples_step.dependOn(&b.addInstallArtifact(example, .{}).step);
+
+        const run_example = b.addRunArtifact(example);
+        b.step(name, b.fmt("Build and run examples/{s}.cpp", .{name})).dependOn(&run_example.step);
+
+        const test_example = b.addRunArtifact(example);
+        test_example.expectExitCode(0);
+        test_step.dependOn(&test_example.step);
+    }
 }

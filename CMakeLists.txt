@@ -67,4 +67,11 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     add_executable(xitdb-test test.cpp)
     target_link_libraries(xitdb-test PRIVATE xitdb)
     add_test(NAME xitdb-test COMMAND xitdb-test)
+
+    # examples/NAME.cpp. ctest runs them too, to catch breakage.
+    foreach(example ledger)
+        add_executable(${example} examples/${example}.cpp)
+        target_link_libraries(${example} PRIVATE xitdb)
+        add_test(NAME example-${example} COMMAND ${example})
+    endforeach()
 endif()
