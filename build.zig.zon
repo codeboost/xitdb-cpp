@@ -3,7 +3,10 @@
     .version = "0.0.0",
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .xitdb = .{ .path = "../xitdb" },
+        .xitdb = .{
+            .url = "git+https://github.com/xit-vcs/xitdb#c126134184cec0820256a0afecc609d7a9b3e288",
+            .hash = "xitdb-0.0.0-EEFkxhE_BwCwXEttKv_v-jOtIhQrmTV2ecDi3N5nEPuD",
+        },
     },
     .paths = .{
         "build.zig",

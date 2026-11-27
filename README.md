@@ -1,6 +1,6 @@
 # xitdbcpp
 
-C++17 bindings for [xitdb](../xitdb), an embedded immutable database written in Zig.
+C++17 bindings for [xitdb](https://github.com/xit-vcs/xitdb), an embedded immutable database written in Zig.
 
 ```cpp
 #include "xitdb.hpp"
@@ -44,7 +44,21 @@ links against `xitdb` the way yours would, and is also built by `zig build`.
 
 ## Building
 
-You need Zig 0.17.0, and xitdb checked out next to this directory (see `build.zig.zon`).
+You need Zig 0.17.0. The first build downloads xitdb at the commit pinned in
+`build.zig.zon` into `zig-pkg/`.
+
+To build against a local checkout of xitdb instead, for instance while changing both,
+pass `--fork`:
+
+```bash
+zig build test --fork=../xitdb
+```
+
+To move to a newer xitdb, pin its commit (the full hash):
+
+```bash
+zig fetch --save=xitdb "git+https://github.com/xit-vcs/xitdb#<commit>"
+```
 
 ```bash
 zig build run    # build and run main.cpp
@@ -85,7 +99,7 @@ functions) that still covers the whole library.
 
 ## Coming from the Zig API
 
-The C++ API mirrors the Zig one, so [xitdb's README](../xitdb/README.md) is the best
+The C++ API mirrors the Zig one, so [xitdb's README](https://github.com/xit-vcs/xitdb#readme) is the best
 documentation. The translation is mechanical:
 
 | Zig | C++ |

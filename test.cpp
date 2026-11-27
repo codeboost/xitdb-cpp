@@ -5,11 +5,6 @@
 
 #include "xitdb.hpp"
 
-#if defined(__APPLE__)
-#include <malloc/malloc.h>
-#elif defined(__GLIBC__)
-#include <malloc.h>
-#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -737,18 +732,10 @@ static void testReplicationReadOnly() {
     std::remove("readonly-replica.db");
 }
 
-static void testIteratorMemoryAndDeepTraversal() {
+static void testEmptyAndDeepIteratorTraversal() {
     auto db = Database::openMemory();
     auto root = db.rootCursor();
-    xitdb_iter *empty = nullptr;
-    CHECK(xitdb_iter_open(&root.raw(), &empty) == XITDB_OK);
-    // A shallow iterator should fit in a single 4 KiB page.
-#if defined(__APPLE__)
-    CHECK(malloc_size(empty) <= 4096);
-#elif defined(__GLIBC__)
-    CHECK(malloc_usable_size(empty) <= 4096);
-#endif
-    xitdb_iter_close(empty);
+    CHECK(!root.iterator().next());
     db.runContext([](WriteCursor &cursor) {
         WriteArrayList list(cursor);
         for (unsigned i = 0; i < 1024; ++i) list.append(Uint{i});
@@ -788,7 +775,7 @@ int main() {
         testFiles("test.db", "test-compact.db");
         testMemory();
         testExpiredCursorCannotChangeHistory();
-        testIteratorMemoryAndDeepTraversal();
+        testEmptyAndDeepIteratorTraversal();
         testRootCursor();
         testRetainedRootReadsLatestBytesAndIndex();
         testRootHashCollections();

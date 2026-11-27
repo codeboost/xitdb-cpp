@@ -266,60 +266,12 @@ pub const Writer = union(xitdb.DatabaseKind) {
     buffered_file: WriterState(.buffered_file),
 };
 
-// Keep two levels with the handle. Only deeper trees need another allocation.
-fn IteratorStack(comptime T: type, comptime max_depth: usize) type {
-    return struct {
-        const Self = @This();
-        local: [2]T = undefined,
-        local_len: usize = 0,
-        heap: std.ArrayList(T) = .empty,
-
-        pub fn init(len: usize) !Self {
-            std.debug.assert(len == 0);
-            return .{};
-        }
-
-        pub fn deinit(self: *Self) void {
-            self.heap.deinit(allocator);
-        }
-
-        pub fn slice(self: *Self) []T {
-            return if (self.heap.capacity == 0) self.local[0..self.local_len] else self.heap.items;
-        }
-
-        pub fn append(self: *Self, level: T) !void {
-            if (self.slice().len == max_depth) return error.Overflow;
-            if (self.heap.capacity == 0) {
-                if (self.local_len < self.local.len) {
-                    self.local[self.local_len] = level;
-                    self.local_len += 1;
-                    return;
-                }
-                try self.heap.ensureTotalCapacity(allocator, self.local_len + 1);
-                self.heap.appendSliceAssumeCapacity(self.local[0..self.local_len]);
-            }
-            try self.heap.append(allocator, level);
-        }
-
-        pub fn pop(self: *Self) ?T {
-            if (self.heap.capacity != 0) return self.heap.pop();
-            if (self.local_len == 0) return null;
-            self.local_len -= 1;
-            return self.local[self.local_len];
-        }
-    };
-}
-
-fn BindingIter(comptime kind: xitdb.DatabaseKind) type {
-    return DB(kind).IteratorWithStack(.read_only, IteratorStack);
-}
-
 pub const Iter = struct {
     handle: *Handle,
     state: union(xitdb.DatabaseKind) {
-        memory: BindingIter(.memory),
-        file: BindingIter(.file),
-        buffered_file: BindingIter(.buffered_file),
+        memory: DB(.memory).Cursor(.read_only).Iter,
+        file: DB(.file).Cursor(.read_only).Iter,
+        buffered_file: DB(.buffered_file).Cursor(.read_only).Iter,
     },
 };
 
@@ -1034,7 +986,7 @@ fn iterOpen(cursor: Cursor, start: IterStart) !*Iter {
     errdefer allocator.destroy(iter);
     switch (handle.db) {
         inline else => |*db, kind| {
-            const ZigIter = BindingIter(kind);
+            const ZigIter = DB(kind).Cursor(.read_only).Iter;
             const zig_cursor = try snapshot(kind, db, cursor);
             const zig_iter = switch (start) {
                 .beginning => try ZigIter.init(zig_cursor),
@@ -1086,12 +1038,7 @@ export fn xitdb_iter_next(iter: *Iter, out: *Cursor, found: *u8) c_int {
 }
 
 export fn xitdb_iter_close(iter: ?*Iter) void {
-    if (iter) |i| {
-        switch (i.state) {
-            inline else => |*state| state.deinit(),
-        }
-        allocator.destroy(i);
-    }
+    if (iter) |i| allocator.destroy(i);
 }
 
 // misc
