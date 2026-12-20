@@ -2689,7 +2689,74 @@ static void testLocaleIndependence() {
     CHECK(out.str() == "[2.5 7654321]");
 }
 
+static void testPureEdits() {
+    Value initial = Map{{"people", Vec{Map{{"age", 30}}}}, {"extra", List{1, 2}}};
+    Value next = update_in(initial, {"people", 0, "age"}, inc);
+    CHECK(get_in(initial, {"people", 0, "age"}) == 30);
+    CHECK(get_in(next, {"people", 0, "age"}) == 31);
+    CHECK(&initial.map().at("extra").list() == &next.map().at("extra").list());
+    CHECK(assoc(Value(nil), "k", 7) == Value(Map{{"k", 7}}));
+    CHECK(assoc(List{1, 2}, -1, 3) == Value(List{1, 3}));
+    CHECK(assoc(SortedMap{}, "a", 1).kind() == Kind::SortedMap);
+    CHECK(conj(Vec{1}, 2) == Value(Vec{1, 2}));
+    CHECK(conj(Set{"a"}, "a") == Value(Set{"a"}));
+    CHECK(dissoc(assoc(initial, "temp", nil), "temp") == initial);
+    CHECK_THROWS(assoc(initial, 0, 1), TypeError);
+    CHECK_THROWS(assoc(Vec{1}, 2, 1), std::out_of_range);
+    CHECK_THROWS(assoc(Vec{1}, -2, 1), std::out_of_range);
+    CHECK_THROWS(assoc_in(initial, {"new", 0}, 42), TypeError);
+    CHECK(assoc_in(initial, {}, 7) == 7);
+
+    Store db = Store::memory();
+    View old = db.reset(initial);
+    auto named = assoc(old, "name", "Florin");
+    auto older = update_in(named, {"people", 0, "age"}, [](Value v, int n) { return v.as<int>() + n; }, 3);
+    auto edited = assoc_in(dissoc(older, "name"), {"nested", "present"}, nil);
+    CHECK(get(named, "name").as<std::string>() == "Florin");
+    CHECK(get_in(named, {"people", 0, "age"}).as<int>() == 30);
+    CHECK(get_in(edited, {"people", 0, "age"}).as<int>() == 33);
+    CHECK(!contains(edited, "name"));
+    CHECK(contains(get(edited, "nested"), "present"));
+    CHECK(count(edited) == 3);
+    CHECK(db.count() == 1);
+    CHECK(!contains(old, "name"));
+    CHECK_THROWS(assoc_in(edited, {"people", 4}, 1), std::out_of_range);
+    CHECK_THROWS(update(named, "name", inc), TypeError);
+    CHECK(db.count() == 1);
+    Store other = Store::memory();
+    CHECK_THROWS(other.reset(edited), UsageError);
+    CHECK(other.count() == 0);
+    db.reset(42);
+    View saved = db.reset(edited);
+    CHECK(db.count() == 3);
+    CHECK(identical(old["extra"], saved["extra"]));
+    CHECK(saved == materialize(edited));
+    CHECK(old == initial);
+    CHECK(other.reset(materialize(edited)) == saved);
+    auto appended = conj(saved["extra"], 3);
+    CHECK(get(appended, -1).as<int>() == 3);
+    CHECK(count(appended) == 3);
+    CHECK(db.reset(assoc(appended, -2, 9)) == Value(List{1, 9, 3}));
+    CHECK(db.reset(assoc_in(old, {}, "fresh")) == Value("fresh"));
+    CHECK(update(Vec{7}, 0, [](int n) { return n * 2; }) == Value(Vec{14}));
+    auto missing = update(old, "count", [](std::optional<int> n) { return n.value_or(0) + 1; });
+    CHECK(missing["count"].as<int>() == 1);
+    auto readded = assoc(dissoc(old, "extra"), "extra", nil);
+    CHECK(count(readded) == 2);
+    CHECK(contains(readded, "extra"));
+    CHECK(readded["extra"].is_nil());
+    CHECK(db.reset(readded) == materialize(readded));
+    auto people = conj(conj(old["people"], 2), 3);
+    CHECK(count(people) == 3);
+    CHECK(db.reset(people) == materialize(people));
+    CHECK(db.reset(assoc_in(old, {"people", 1, "age"}, 5))["people"][1]["age"] == Value(5));
+    db.transact([](Draft root) {
+        CHECK_THROWS(assoc(root.view(), "x", 1), UsageError);
+    });
+}
+
 int main() {
+    testPureEdits();
     testValueKinds();
     testValueEquality();
     testBraces();

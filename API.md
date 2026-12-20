@@ -55,7 +55,7 @@ example (indexes and pagination, large values, compaction, replication), see
 [README.md](README.md).
 
 - [How it works](#how-it-works)
-- [The four types](#the-four-types)
+- [The five types](#the-five-types)
 - [The vocabulary](#the-vocabulary)
 - [Values](#values)
 - [Reading](#reading)
@@ -109,12 +109,13 @@ half of a change.
 On disk, a store is a single file that only ever grows at its end. In memory, it is the same
 structure in a buffer.
 
-## The four types
+## The five types
 
 | Type | What it is |
 | --- | --- |
 | `Store` | The database. It has one current value, which a transaction replaces as a whole. Every moment stays readable. |
 | `View` | A read-only handle to a value in the store: a moment, or anything inside one. It is a cursor, not a copy, and what it shows never changes. |
+| `Edit` | An immutable set of edits to a committed snapshot, held in memory. |
 | `Draft` | A writable handle to the value being built inside a transaction. |
 | `Value` | An ordinary in-memory value, for writing literals (`Map{...}`, `Vec{...}`) and for holding what `materialize` reads out. |
 
@@ -548,6 +549,46 @@ other.reset(materialize(db.deref()));
 
 ## Functional programming in C++
 
+### Pure collection functions
+
+Use `assoc`, `assoc_in`, `update`, `update_in`, `dissoc` and `conj` without starting a transaction.
+The first argument determines what you get back.
+
+| Input | Result | What changes |
+| --- | --- | --- |
+| `Value` or literal | `Value` | Copies the containers on the edited path. Unchanged nested collections share memory. |
+| Committed `View` or `Edit` | `Edit` | Records changed keys in memory and keeps the original snapshot for untouched data. |
+| `Draft` | Same `Draft` | Writes inside the active transaction. |
+
+```cpp
+using namespace xitdb;
+Value initial = Map{{"person", Map{{"age", 30}}}, {"audit", Vec{1, 2}}};
+Value older = update_in(initial, {"person", "age"}, inc);
+
+Store db = Store::memory();
+View original = db.reset(initial);
+auto named = assoc(original, "name", "Florin");
+auto preview = update_in(named, {"person", "age"}, inc);
+int age = preview["person"]["age"].as<int>();  // 31
+// db.count() is still 1. Both original and named still show age 30.
+View saved = db.reset(preview);                 // one new moment
+bool shared = identical(original["audit"], saved["audit"]);
+```
+
+An `Edit` supports `get`, `get_in`, indexing, `count`, `contains` and `materialize`.
+Use `materialize(preview)` to get an independent `Value` before closing the store,
+passing data to another thread or copying to another store. Edits use the original
+snapshot even when a newer moment exists. Resetting an edit replaces the current
+root with that branch. It does not merge concurrent changes.
+
+Pure updates call the function with the selected `Value` or a requested scalar
+type, and use its return value as the replacement. Updating a collection this
+way materializes that collection. Prefer a deeper path to change one leaf.
+Each new edit copies the table of changed keys at each level on its path.
+Adding to a set copies the set. For many writes in one pass, use a `Draft`.
+
+### Transaction functions
+
 Nothing above requires a file. `Store::memory()` gives you the same immutable maps, vectors,
 lists and sets as plain program state, and with them a way to write C++ in a functional
 style without giving up the language.
@@ -913,7 +954,8 @@ marked † return a Draft; the rest return Views.
 | `materialize(v)` | Reads everything into a `Value`. |
 | `identical(a, b)` | Whether two Views are the very same data. |
 
-Writes take a Draft, change it, and return it.
+Writes take a Draft, change it, and return it. The first six also support
+[pure edits](#pure-collection-functions) of a Value, committed View or Edit.
 
 | | |
 | --- | --- |
@@ -964,11 +1006,9 @@ library closely enough that most code translates line for line:
 
 Where it differs:
 
-- **Writes are checked at compile time.** `assoc` takes a `Draft`, so writing to a View
-  doesn't compile. (In Clojure, `assoc` on a database value outside a transaction quietly
-  builds an in-memory copy.)
-- **The functions change the Draft** instead of returning a new value, as with a transient.
-  They return the same Draft, so code written in the threading style still reads the same.
+- **The first argument selects the behavior.** With a Draft, `assoc` edits the
+  transaction and returns the same Draft. With a committed View, it returns an
+  Edit that can be inspected, branched or committed later.
 - **Map keys and set members are strings.** Integers are indexes into vectors and lists.
 - **A List grows at its end.** `conj` appends to a List and `pop` removes its last item,
   as for a Vec. Clojure's lists grow and shrink at the front.

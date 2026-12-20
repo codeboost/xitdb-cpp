@@ -99,6 +99,7 @@ A few things in there are worth a sentence each:
 * A **`Store`** is the database. It holds one value, and every transaction replaces that value with a new one while keeping the old. Each value it has held is called a "moment".
 * A **`Draft`** is the new moment while a transaction is building it. The functions that write take a Draft, and you only get one inside a transaction.
 * A **`View`** is a read-only handle to a value in the store: a moment, or anything inside one. It is a cursor, not a copy, so nothing is loaded until you ask for it with `as`.
+* An **`Edit`** is a [pure change](API.md#pure-collection-functions) to a committed snapshot. For example, `auto next = assoc(moment, "name", "Florin");` leaves the store alone until `db.reset(next);`.
 * **`assoc`** ("associate") sets a key. **`get`** reads one, and **`deref`** ("dereference") reads the store's current value.
 * `Map{...}` and `Vec{...}` are ordinary in-memory literals. They are a `std::map` and a `std::vector` of values, so you can also build them in a loop.
 * A key that isn't there reads as `nil` rather than failing: `get(moment, "baz").is_nil()` is true, and `moment["people"][7]["name"].value_or("nobody")` is `"nobody"`.
