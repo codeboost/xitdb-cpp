@@ -580,9 +580,10 @@ It keeps its original snapshot even when a newer moment exists. `reset` replaces
 the current root with that branch. It does not merge concurrent changes.
 
 An `Edit` supports `get`, `get_in`, indexing, `count`, `contains` and `materialize`.
-On a committed `View` or an `Edit`, `assoc` and `assoc_in` can put another `Edit` or
-committed `View` in place without copying its data. Keep every Store the Edit
-borrows from open. If any data belongs to another Store, `reset` throws
+On a committed `View` or an `Edit`, `assoc`, `assoc_in` and `conj` can share another
+`Edit` or committed `View`. For sets, `conj` copies the string at once, even from
+a View of another Store. Keep every Store the Edit borrows from open.
+If any borrowed data belongs to another Store, `reset` throws
 `UsageError`. Use `materialize(preview)` to get an independent `Value` before
 closing a Store, passing data to another thread or copying to another Store.
 
@@ -597,8 +598,9 @@ A pure update must return a replacement. It cannot return `void` or a `Draft`.
 When editing a snapshot, returning an `Edit` or a committed `View` preserves
 sharing. A returned `Value` is written in full.
 
-Each new edit copies the table of changed keys at each level on its path.
-For many writes in one pass, use a `Draft`.
+At each level on the edited path, updating the table of changes takes
+O(log(k + 1)) time for k changed keys. For many writes in one pass, use a
+`Draft` to write directly to the Store.
 
 ### Transaction functions
 

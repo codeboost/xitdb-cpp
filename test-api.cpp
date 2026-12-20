@@ -2815,6 +2815,30 @@ static void testEditGrafts() {
     CHECK_THROWS(db.reset(foreign), UsageError);
     CHECK(db.count() == 2);
     CHECK(identical(db.deref(), saved));
+
+    View source = old["child"];
+    for (Value initial : {Value(Vec{}), Value(List{}), Value(nil)}) {
+        Edit empty(initial);
+        auto fromView = conj(empty, source);
+        auto fromEdit = conj(empty, Edit(source));
+        for (auto appended : {fromView, fromEdit}) {
+            View result = db.reset(appended);
+            CHECK(result.kind() == (initial.is_nil() ? Kind::Vec : initial.kind()));
+            CHECK(identical(result[0], source));
+        }
+        View changed = db.reset(conj(empty, child));
+        CHECK(contains(changed[0], "extra"));
+        CHECK(identical(changed[0]["items"], source["items"]));
+    }
+
+    View log = db.reset(Map{{"events", Vec{1}}});
+    View updated = db.reset(update(log, "events", conj, source));
+    CHECK(identical(updated["events"][1], source));
+    auto invalid = conj(updated["events"], other.deref());
+    const auto moments = db.count();
+    CHECK_THROWS(db.reset(invalid), UsageError);
+    CHECK(db.count() == moments);
+    CHECK(identical(db.deref(), updated));
 }
 
 static void testEditSets() {
@@ -2843,7 +2867,80 @@ static void testEditSets() {
             CHECK(get(edited, member).as<std::string>() == member);
             CHECK(get(saved, member) == Value(member));
         }
+
+        Store other = Store::memory();
+        auto local = conj(edited, db.reset("local"));
+        auto copied = conj(local, other.reset("foreign"));
+        CHECK_THROWS(conj(copied, old), TypeError);
+        CHECK_THROWS(conj(copied, edited), TypeError);
+        CHECK(db.reset(copied) == Value(Set{"a", "b", "c", "local", "foreign"}));
+        // Indexing must also give an owned string, with no link to other.
+        CHECK(db.reset(copied["foreign"]) == Value("foreign"));
     }
+}
+
+static void testEditChanges() {
+    Store db = Store::memory();
+    auto check = [&](const Edit &edit, const Value &expected) {
+        CHECK(count(edit) == count(expected));
+        CHECK(materialize(edit) == expected);
+        CHECK(db.reset(edit) == expected);
+    };
+
+    Vec items{0};
+    Edit vec = db.reset(items);
+    for (int i = 1; i <= 2048; ++i) {
+        vec = conj(vec, i);
+        items.emplace_back(i);
+    }
+    for (int i = 0; i <= 2048; i += 17) {
+        vec = assoc(vec, i, -i - 1);
+        items[i] = -i - 1;
+    }
+    check(vec, items);
+
+    Map entries{{"keep", 1}, {"remove", 2}, {"replace", 3}};
+    Edit map = dissoc(db.reset(entries), "remove");
+    entries.erase("remove");
+    map = assoc(map, "replace", nil);
+    entries["replace"] = nil;
+    const Edit branch = map;
+    const Map original = entries;
+    Set members{"base"};
+    Edit set = db.reset(members);
+    for (int i = 0; i < 1024; ++i) {
+        // Mix left and right insertions. The keys are longer than a short string.
+        auto key = "a long shared key prefix " + std::to_string((i * 317) % 1024);
+        map = assoc(map, key, i);
+        entries[key] = i;
+        set = conj(set, key);
+        members.insert(key);
+        if (i % 5 == 0) {
+            map = assoc(map, key, -i);
+            entries[key] = -i;
+            set = conj(set, key);
+        }
+        if (i % 7 == 0) {
+            map = dissoc(map, key);
+            entries.erase(key);
+            CHECK(!contains(map, key));
+            CHECK(map[key].is_nil());
+        }
+        if (i % 14 == 0) {
+            map = assoc(map, key, nil);
+            entries[key] = nil;
+            CHECK(contains(map, key));
+            CHECK(map[key].is_nil());
+        }
+    }
+    map = assoc(map, "replace", 4);
+    entries["replace"] = 4;
+    CHECK(!contains(branch, "remove"));
+    CHECK(contains(branch, "replace"));
+    CHECK(branch["replace"].is_nil());
+    check(branch, original);
+    check(map, entries);
+    check(set, members);
 }
 
 static void testEditAppendSize() {
@@ -2879,6 +2976,7 @@ int main() {
     testEditUpdates();
     testEditGrafts();
     testEditSets();
+    testEditChanges();
     testEditAppendSize();
     testValueKinds();
     testValueEquality();

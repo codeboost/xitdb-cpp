@@ -601,8 +601,9 @@ bool operator!=(const Value &a, const View &b);
 /// Prints the materialized value, as Value does.
 std::ostream &operator<<(std::ostream &out, const View &view);
 
-/// An immutable preview or branch of a committed View. Only changed
-/// branches are recorded. Keep every Store the Edit borrows from open.
+/// An immutable preview or branch of a committed View. At each level
+/// on the edited path, recording a change takes O(log(k + 1)) time
+/// for k changed keys. Keep every Store the Edit borrows from open.
 /// materialize() detaches the result. Store::reset publishes it in one
 /// transaction if all borrowed data belongs to that Store.
 class Edit {
@@ -625,14 +626,13 @@ private:
             return a.is_name() ? a.name() < b.name() : a.index() < b.index();
         }
     };
-    // A null child removes a map entry. A stored nil has a real child.
-    using Changes = std::map<Key, std::shared_ptr<const Edit>, Less>;
+    struct Changes;
     std::variant<View, Value> base_;
     std::shared_ptr<const Changes> changes_;
     uint64_t size_ = 0;
 
     std::optional<Key> resolve(const Key &key) const;
-    Edit replace(const Key &key, std::shared_ptr<const Edit> child) const;
+    Edit replace(const Key &key, std::shared_ptr<const Edit> child, bool present) const;
     Edit put(const Path &path, size_t depth, Edit value) const;
     void write(const Draft &target) const;
     friend class Store;
@@ -644,6 +644,7 @@ public:
     [[nodiscard]] Edit assoc_in(const Path &path, const Edit &value) const;
     [[nodiscard]] Edit dissoc(const Key &key) const;
     [[nodiscard]] Edit conj(const Value &value) const;
+    [[nodiscard]] Edit conj(const Edit &value) const;
 };
 
 /// A writable handle to a value inside a transaction: the new moment, or a
@@ -1211,7 +1212,10 @@ inline constexpr identical_fn identical{};
 // parameter. Otherwise they materialize the selection. As on a Value,
 // generic lambdas get a Value and typed callbacks can ask for a scalar
 // or optional. The return value replaces the selection. An Edit or a
-// committed View can be shared, just as with assoc and assoc_in.
+// committed View can be shared, just as with assoc, assoc_in and conj.
+//
+// On an Edit, conj can append an Edit or a committed View. For sets it
+// copies the string at once, even from a View of another Store.
 //
 // A Draft accepts a Value (so any literal), a View, or another Draft:
 //
@@ -1348,10 +1352,10 @@ struct conj_fn {
     /// Adds one item to a collection.
     ///
     ///   Vec, List         appends it
-    ///   Set, SortedSet    adds the member, which must be a String (or a
-    ///                     View or Draft of one, of this Store). Does
-    ///                     nothing if it is already there. A member's bytes
-    ///                     are written, not shared, even from a View.
+    ///   Set, SortedSet    adds the member, which must be a String. Does
+    ///                     nothing if it is already there. A Draft accepts
+    ///                     a View or Draft of a string from the same Store
+    ///                     and writes the member's bytes.
     ///   nil               becomes a Vec with that item
     ///
     /// Throws TypeError for maps (use assoc) and scalars.
@@ -1363,6 +1367,7 @@ struct conj_fn {
     Draft operator()(const Draft &coll, const Draft &val) const;
     [[nodiscard]] Value operator()(const Value &coll, const Value &val) const;
     [[nodiscard]] Edit operator()(const Edit &coll, const Value &val) const;
+    [[nodiscard]] Edit operator()(const Edit &coll, const Edit &val) const;
 };
 inline constexpr conj_fn conj{};
 
@@ -3858,8 +3863,77 @@ inline Store Store::compact(const std::string &path) {
     return Store(db_.compact(path));
 }
 
-// Pure edits. A branch borrows its original View or owns an immutable
-// Value. Each edit copies only the changed-key tables along its path.
+// Pure edits. A branch borrows a View or owns a Value.
+
+// A persistent AVL tree. Share the entries too, so copying a path never
+// copies the strings in its keys. A null child removes a map entry. A
+// stored nil has a real child.
+struct Edit::Changes {
+    using Tree = std::shared_ptr<const Changes>;
+    using Entry = std::pair<Key, std::shared_ptr<const Edit>>;
+    using Item = std::shared_ptr<const Entry>;
+
+    Item item;
+    Tree left, right;
+    int height;
+
+    static int heightOf(const Tree &tree) { return tree ? tree->height : 0; }
+
+    Changes(const Item &item, const Tree &left, const Tree &right)
+        : item(item), left(left), right(right), height(1 + std::max(heightOf(left), heightOf(right))) {}
+
+    static Tree node(const Item &item, const Tree &left, const Tree &right) {
+        return std::make_shared<const Changes>(item, left, right);
+    }
+
+    // Rotate as we rebuild the search path, leaving older roots intact.
+    static Tree balance(const Item &item, const Tree &left, const Tree &right) {
+        if (heightOf(left) > heightOf(right) + 1) {
+            if (heightOf(left->left) >= heightOf(left->right))
+                return node(left->item, left->left, node(item, left->right, right));
+            const auto &mid = left->right;
+            return node(mid->item, node(left->item, left->left, mid->left), node(item, mid->right, right));
+        }
+        if (heightOf(right) > heightOf(left) + 1) {
+            if (heightOf(right->right) >= heightOf(right->left))
+                return node(right->item, node(item, left, right->left), right->right);
+            const auto &mid = right->left;
+            return node(mid->item, node(item, left, mid->left), node(right->item, mid->right, right->right));
+        }
+        return node(item, left, right);
+    }
+
+    static Tree insert(const Tree &tree, const Item &item) {
+        if (!tree) return node(item, nullptr, nullptr);
+        Less less;
+        const auto &key = tree->item->first;
+        if (less(item->first, key))
+            return balance(tree->item, insert(tree->left, item), tree->right);
+        if (less(key, item->first))
+            return balance(tree->item, tree->left, insert(tree->right, item));
+        return node(item, tree->left, tree->right);
+    }
+
+    const Entry *find(const Key &key) const {
+        Less less;
+        auto tree = this;
+        while (tree) {
+            if (less(key, tree->item->first)) tree = tree->left.get();
+            else if (less(tree->item->first, key)) tree = tree->right.get();
+            else return tree->item.get();
+        }
+        return nullptr;
+    }
+
+    // Replay appends in ascending index order.
+    template <class F>
+    void each(const F &f) const {
+        if (left) left->each(f);
+        f(item->first, item->second);
+        if (right) right->each(f);
+    }
+};
+
 inline Edit::Edit(const View &source) : base_(source) {
     if (detail::inTransaction(source))
         throw UsageError("xitdb: pure edits require a committed view");
@@ -3882,31 +3956,28 @@ inline std::optional<Key> Edit::resolve(const Key &key) const {
 }
 
 inline bool Edit::contains(const Key &key) const {
-    auto at = resolve(key);
-    if (!at) return false;
+    const Kind k = kind();
+    if (k == Kind::Vec || k == Kind::List) return detail::resolveIndex(key.index(), size()).has_value();
     if (changes_) {
-        auto it = changes_->find(*at);
-        if (it != changes_->end()) return bool(it->second);
+        if (auto entry = changes_->find(key)) return bool(entry->second);
     }
-    return std::visit([&](const auto &v) { return core::contains(v, *at); }, base_);
+    return std::visit([&](const auto &v) { return core::contains(v, key); }, base_);
 }
 
 inline Edit Edit::operator[](const Key &key) const {
     auto at = resolve(key);
     if (!at) return Edit(Value{});
     if (changes_) {
-        auto it = changes_->find(*at);
-        if (it != changes_->end()) return it->second ? *it->second : Edit(Value{});
+        if (auto entry = changes_->find(*at)) return entry->second ? *entry->second : Edit(Value{});
     }
     return std::visit([&](const auto &v) { return Edit(get(v, *at)); }, base_);
 }
 
-inline Edit Edit::replace(const Key &key, std::shared_ptr<const Edit> child) const {
+inline Edit Edit::replace(const Key &key, std::shared_ptr<const Edit> child, bool present) const {
     Edit result = *this;
-    auto changes = changes_ ? std::make_shared<Changes>(*changes_) : std::make_shared<Changes>();
-    result.size_ = size() - contains(key) + bool(child);
-    changes->insert_or_assign(key, std::move(child));
-    result.changes_ = std::move(changes);
+    result.size_ = size() - present + bool(child);
+    auto item = std::make_shared<const Changes::Entry>(key, std::move(child));
+    result.changes_ = Changes::insert(changes_, item);
     return result;
 }
 
@@ -3915,10 +3986,12 @@ inline Edit Edit::put(const Path &path, size_t depth, Edit value) const {
     const auto &key = path[depth];
     if (is_nil()) return Edit(Value(Map{})).put(path, depth, std::move(value));
     Key at = key;
+    bool present = false;
     switch (kind()) {
     case Kind::Map:
     case Kind::SortedMap:
         if (!key.is_name()) detail::badKey("assoc", key, kind());
+        present = contains(key);
         break;
     case Kind::Vec:
     case Kind::List:
@@ -3926,12 +3999,13 @@ inline Edit Edit::put(const Path &path, size_t depth, Edit value) const {
             auto index = resolve(key);
             if (!index) throw std::out_of_range("xitdb: assoc: index out of range");
             at = *index;
+            present = true;
         }
         break;
     default: detail::badKind("assoc", kind());
     }
     if (depth + 1 < path.size()) value = (*this)[at].put(path, depth + 1, std::move(value));
-    return replace(at, std::make_shared<Edit>(std::move(value)));
+    return replace(at, std::make_shared<Edit>(std::move(value)), present);
 }
 
 inline Edit Edit::assoc_in(const Path &path, const Value &value) const {
@@ -3946,18 +4020,25 @@ inline Edit Edit::dissoc(const Key &key) const {
     const Kind k = kind();
     if (k != Kind::Nil && !detail::isMapKind(k)) detail::badKind("dissoc", k);
     if (!key.is_name()) detail::badKey("dissoc", key, k);
-    return contains(key) ? replace(key, nullptr) : *this;
+    return contains(key) ? replace(key, nullptr, true) : *this;
 }
 
 inline Edit Edit::conj(const Value &value) const {
-    if (is_nil()) return Edit(Value(Vec{value}));
-    if (kind() == Kind::Vec || kind() == Kind::List) return assoc_in({size()}, value);
-    if (detail::isSetKind(kind())) {
-        Key member(value.as<std::string>());
+    return conj(Edit(value));
+}
+
+inline Edit Edit::conj(const Edit &value) const {
+    const Kind k = kind();
+    if (k == Kind::Nil) return Edit(Value(Vec{})).assoc_in({0}, value);
+    if (k == Kind::Vec || k == Kind::List) return assoc_in({size()}, value);
+    if (detail::isSetKind(k)) {
+        const Kind memberKind = value.kind();
+        if (memberKind != Kind::String) detail::conversionError<std::string>(memberKind);
+        Key member(std::visit([](const auto &v) { return v.template as<std::string>(); }, value.base_));
         if (contains(member)) return *this;
-        return replace(member, std::make_shared<Edit>(value));
+        return replace(member, std::make_shared<Edit>(Value(member.name())), false);
     }
-    detail::badKind("conj", kind());
+    detail::badKind("conj", k);
 }
 
 inline Value Edit::materialize() const {
@@ -3969,12 +4050,12 @@ inline Value Edit::materialize() const {
     auto map = [&](auto entries) {
         if (view) {
             for (const auto &[name, value] : core::entries(*view))
-                if (!changes_->count(name)) entries.emplace(name, value.materialize());
+                if (!changes_->find(name)) entries.emplace(name, value.materialize());
         }
-        for (const auto &[key, child] : *changes_) {
+        changes_->each([&](const Key &key, const auto &child) {
             if (child) entries.insert_or_assign(key.name(), child->materialize());
             else entries.erase(key.name());
-        }
+        });
         return Value(std::move(entries));
     };
     auto sequence = [&](auto items) {
@@ -3982,18 +4063,18 @@ inline Value Edit::materialize() const {
         if (view) {
             size_t i = 0;
             for (const auto &value : core::seq(*view)) {
-                if (!changes_->count(i)) items[i] = value.materialize();
+                if (!changes_->find(i)) items[i] = value.materialize();
                 ++i;
             }
         }
-        for (const auto &[key, child] : *changes_) items[key.index()] = child->materialize();
+        changes_->each([&](const Key &key, const auto &child) { items[key.index()] = child->materialize(); });
         return Value(std::move(items));
     };
     auto set = [&](auto members) {
         if (view) {
             for (const auto &value : core::seq(*view)) members.insert(value.as<std::string>());
         }
-        for (const auto &change : *changes_) members.insert(change.first.name());
+        changes_->each([&](const Key &key, const auto &) { members.insert(key.name()); });
         return Value(std::move(members));
     };
     switch (kind()) {
@@ -4010,14 +4091,12 @@ inline Value Edit::materialize() const {
 inline void Edit::write(const Draft &target) const {
     std::visit([&](const auto &v) { core::assoc_in(target, {}, v); }, base_);
     if (!changes_) return;
-    if (detail::isSetKind(kind())) {
-        for (const auto &change : *changes_) core::conj(target, change.first.name());
-        return;
-    }
-    for (const auto &[key, child] : *changes_) {
-        if (child) child->write(target[key]);
+    const bool set = detail::isSetKind(kind());
+    changes_->each([&](const Key &key, const auto &child) {
+        if (set) core::conj(target, key.name());
+        else if (child) child->write(target[key]);
         else core::dissoc(target, key);
-    }
+    });
 }
 
 inline View Store::reset(const Edit &edit) {
@@ -4035,12 +4114,19 @@ inline constexpr bool isEditFunction = std::is_same_v<F, assoc_fn> || std::is_sa
 template <class T, class F, class... Args>
 T pureUpdate(T old, F &f, Args &&...args) {
     auto call = [&](auto &&arg) -> T {
-        using R = std::decay_t<std::invoke_result_t<F &, decltype(arg), Args...>>;
-        if constexpr (std::is_void_v<R> || std::is_same_v<R, Draft>) {
-            static_assert(AlwaysFalse<R>::value, "xitdb: a pure update must return a replacement, not void or a Draft");
+        if constexpr (!std::is_invocable_v<F &, decltype(arg), Args &&...>) {
+            static_assert(AlwaysFalse<decltype(arg)>::value,
+                          "xitdb::update: can't call the function with the selected value and arguments");
         } else {
-            // Direct construction keeps an Edit or borrows a View on the Edit path.
-            return T(f(std::forward<decltype(arg)>(arg), std::forward<Args>(args)...));
+            using R = std::invoke_result_t<F &, decltype(arg), Args &&...>;
+            if constexpr (std::is_void_v<R> || std::is_same_v<std::decay_t<R>, Draft>) {
+                static_assert(AlwaysFalse<R>::value, "xitdb: a pure update must return a replacement, not void or a Draft");
+            } else if constexpr (!std::is_constructible_v<T, R>) {
+                static_assert(AlwaysFalse<R>::value, "xitdb::update: can't use the function's result as the replacement");
+            } else {
+                // Direct construction keeps an Edit or borrows a View on the Edit path.
+                return T(f(std::forward<decltype(arg)>(arg), std::forward<Args>(args)...));
+            }
         }
     };
     auto value = [&]() -> Value {
@@ -4107,6 +4193,9 @@ inline Value conj_fn::operator()(const Value &coll, const Value &val) const {
     return Edit(coll).conj(val).materialize();
 }
 inline Edit conj_fn::operator()(const Edit &coll, const Value &val) const {
+    return coll.conj(val);
+}
+inline Edit conj_fn::operator()(const Edit &coll, const Edit &val) const {
     return coll.conj(val);
 }
 template <class F, class... Args>
