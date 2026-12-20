@@ -66,9 +66,10 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     enable_testing()
     # test.cpp covers the low-level bindings, test-api.cpp the high-level API,
     # and test-readme.cpp the examples in README.md and README-LOWLEVEL.md
+    find_package(Threads REQUIRED) # test-api.cpp has a test with threads
     foreach(test test test-api test-readme)
         add_executable(xitdb-${test} ${test}.cpp)
-        target_link_libraries(xitdb-${test} PRIVATE xitdb)
+        target_link_libraries(xitdb-${test} PRIVATE xitdb Threads::Threads)
         add_test(NAME xitdb-${test} COMMAND xitdb-${test})
     endforeach()
 

@@ -66,6 +66,7 @@ example (indexes and pagination, large values, compaction, replication), see
 - [Lists](#lists)
 - [Sets](#sets)
 - [Sorted maps and sets](#sorted-maps-and-sets)
+- [Threads](#threads)
 - [Errors](#errors)
 - [Using the low-level API alongside](#using-the-low-level-api-alongside)
 - [Storage layout](#storage-layout)
@@ -630,7 +631,7 @@ its whole history in it.
 
 Two things to keep in mind. A store keeps every moment, so a long-running in-memory one
 grows as it is written to; nothing is reclaimed until you `compact` it into a file. And a
-store is not thread safe: use it from one thread at a time.
+store is used from one thread at a time: see [Threads](#threads) for how to share its data.
 
 ## Lists
 
@@ -708,6 +709,102 @@ prefix you're scanning. A `SortedSet` works the same way with `seq(set, from)` a
 
 Keys are compared byte by byte, so encode them to sort the way you want: ISO dates as above,
 numbers zero-padded or big-endian.
+
+## Threads
+
+Reading from many threads at once is safe and needs no locks, on one condition: **each
+thread uses its own `Store`.** A single `Store` must not be used from two threads at the same
+time, even if both only read.
+
+The reason is that a `Store` is one handle on the database, with one position in the file and
+one buffer, and reading moves that position. A `View` reads through the Store it came from,
+so handing a View to another thread is the same as sharing the Store.
+
+### A file: one Store per thread
+
+This is what xitdb is designed for. One `Store` writes, and every thread that reads opens
+its own, read-only:
+
+```cpp
+// in each reader thread
+xitdb::FileOptions opts;
+opts.readOnly = true;
+xitdb::Store reader = xitdb::Store::open("main.db", opts);
+
+xitdb::View moment = reader.deref();   // the latest committed moment
+```
+
+- **Readers never wait.** They take no lock, and block neither the writer nor each other.
+- **A reader only ever sees whole moments.** A transaction becomes visible when it commits,
+  never half way, so anything a reader computes from one moment is consistent.
+- **A reader keeps up by itself.** `deref()` and `count()` show each new moment as it is
+  committed. There is nothing to reopen or refresh.
+- **A reader's Views stay valid** however much is written afterward, because committed data
+  is never overwritten.
+
+Open readers with `readOnly`. Without it, opening a file can write to it (an empty file
+becomes a new database), and it would wait for the writer's lock.
+
+There is one writer at a time. A `Store` opened for writing holds an exclusive lock on the
+file, so a second one, in this process or another, waits for the first to close (or throws
+`xitdb::Error("WouldBlock")` if you set `lockNonblocking`). When several threads need to
+write, give the writing to one thread, or share one writer `Store` under a mutex as shown
+below.
+
+### In memory: one Store, so hand out values
+
+An in-memory store has no file for a second `Store` to open, so there is one handle and one
+thread using it at a time. There are three ways to work with that.
+
+Give other threads a `Value`. It is plain immutable data with no tie to the store, and can be
+read from any number of threads:
+
+```cpp
+const xitdb::Value snapshot = materialize(db.deref());
+
+std::thread worker([&] {
+    count(get(snapshot, "tasks"));   // safe, whatever happens to db meanwhile
+});
+```
+
+Or give another thread its own copy of the whole store. Take the bytes on the thread that
+owns the store, since the next write there invalidates `memoryBytes()`:
+
+```cpp
+const std::string bytes(db.database().memoryBytes());
+
+std::thread other([&] {
+    xitdb::Store copy = xitdb::Store::memory(bytes);
+    ...
+});
+```
+
+Or share the one store under a mutex. It has to cover every use, reads included, so a
+reader/writer lock is no help. Take what you need out as an ordinary C++ value before you
+unlock:
+
+```cpp
+std::mutex mutex;
+
+// in any thread
+int64_t hits;
+{
+    const std::lock_guard<std::mutex> lock(mutex);
+    db.swap(update, "hits", inc);
+    hits = get(db.deref(), "hits").as<int64_t>();
+}
+```
+
+### What stays on its own thread
+
+A `View`, a `Draft`, a `History`, and the sequences from `seq` and `entries` all belong to
+the thread that is using their `Store`. To pass data to another thread, pass a `Value`, or
+pass the keys (and the moment's index, if it matters) and let that thread look it up through
+its own Store.
+
+Two things invalidate a reader's Views, both of which replace the file's contents rather
+than add to them: the file being swapped for a compacted one, and a replica being rebuilt
+from the start by `applyReplicated`.
 
 ## Errors
 
@@ -887,4 +984,4 @@ The files are not interchangeable with xitdb-clj's, which encodes keys different
 - Converting to and from your own types, and `as<std::vector<T>>()` and the like.
 - A sequence library (`map`, `filter`, `reduce`). Collections work in a range-for, which
   covers the simple cases.
-- Using one Store from several threads. Open one per thread, read-only for readers.
+- A thread-safe handle. A Store is used from one thread at a time; see [Threads](#threads).

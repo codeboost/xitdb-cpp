@@ -783,9 +783,16 @@ private:
 /// database made with the low-level API in that layout can be opened as a
 /// Store, and the other way around; see "Storage layout" in API.md.
 ///
-/// A Store is not thread safe, and neither are the Views and Drafts made
-/// from it. To read from other threads, give each its own Store opened
-/// with FileOptions::readOnly. A Store can be moved; Views stay valid.
+/// Threads: reading from many threads at once is safe and needs no locks,
+/// as long as each thread has its own Store. Open one per reader thread
+/// with FileOptions::readOnly; it sees each new moment as it is committed.
+/// One Store, and the Views, Drafts and sequences made from it, must not be
+/// used from two threads at the same time, even if both only read. An
+/// in-memory Store can't be opened twice, so share its data as a Value, as
+/// a copy (Store::memory with its bytes), or under a mutex. See "Threads"
+/// in API.md.
+///
+/// A Store can be moved; Views stay valid.
 class Store {
 public:
     /// Opens a database file, creating it if it doesn't exist. The file is

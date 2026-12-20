@@ -6,6 +6,7 @@
 #include "xitdb-api.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <clocale>
@@ -15,10 +16,12 @@
 #include <locale>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -2159,6 +2162,147 @@ static void testGuideConcepts() {
     }
 }
 
+// "Threads" in API.md. Threads other than the main one only count what
+// they see; the CHECKs are made afterward, on the main thread.
+static void testThreads() {
+    // a file: one writer, and readers that each open their own read-only Store
+    const std::filesystem::path dir = makeTempDir();
+    const std::string path = (dir / "threads.db").string();
+    {
+        Store db = Store::open(path);
+        db.reset(Map{{"alice", 10000}, {"bob", 5000}, {"carol", 0}});
+
+        const int commits = 200;
+        const int readerCount = 4;
+        std::atomic<bool> done{false};
+        std::atomic<int> started{0};
+        std::atomic<uint64_t> reads{0}, inconsistent{0}, wentBack{0}, errors{0}, sawEverything{0};
+
+        std::vector<std::thread> readers;
+        for (int r = 0; r < readerCount; r++) {
+            readers.emplace_back([&] {
+                bool counted = false;
+                try {
+                    FileOptions opts;
+                    opts.readOnly = true;
+                    Store reader = Store::open(path, opts);
+
+                    const auto total = [](const View &moment) {
+                        return get(moment, "alice").as<int64_t>() + get(moment, "bob").as<int64_t>() +
+                               get(moment, "carol").as<int64_t>();
+                    };
+
+                    // a View held for the whole run, while the file grows
+                    const View first = reader.deref_at(0);
+                    uint64_t lastCount = 0;
+                    while (!done.load()) {
+                        const uint64_t n = reader.count();
+                        if (n < lastCount) wentBack++;
+                        lastCount = n;
+
+                        // money is only ever moved, so any whole moment adds up
+                        if (total(reader.deref()) != 15000) inconsistent++;
+                        if (total(reader.deref_at(n / 2)) != 15000) inconsistent++;
+                        if (get(first, "alice").as<int64_t>() != 10000) inconsistent++;
+                        reads++;
+                        if (!counted) {
+                            counted = true;
+                            started++;
+                        }
+                    }
+                    // a reader sees every commit without being reopened
+                    if (reader.count() == static_cast<uint64_t>(commits) + 1) sawEverything++;
+                } catch (const std::exception &) {
+                    errors++;
+                }
+                if (!counted) started++;
+            });
+        }
+        // write only once every reader is reading, so they overlap
+        while (started.load() < readerCount) std::this_thread::yield();
+
+        const char *names[] = {"alice", "bob", "carol"};
+        for (int i = 0; i < commits; i++) {
+            const char *from = names[i % 3];
+            const char *to = names[(i + 1) % 3];
+            db.transact([&](Draft m) {
+                const int64_t available = get(m, from).as<int64_t>();
+                const int64_t amount = available / 3;
+                assoc(m, from, available - amount);
+                update(m, to, [&](int64_t balance) { return balance + amount; });
+            });
+        }
+        done = true;
+        for (std::thread &reader : readers) reader.join();
+
+        CHECK(db.count() == static_cast<uint64_t>(commits) + 1);
+        CHECK(errors == 0);
+        CHECK(inconsistent == 0);
+        CHECK(wentBack == 0);
+        CHECK(reads >= static_cast<uint64_t>(readerCount));
+        CHECK(sawEverything == static_cast<uint64_t>(readerCount));
+    }
+    std::filesystem::remove_all(dir);
+
+    // in memory there is one handle, so other threads are given a Value or a
+    // copy, or every use is serialized with a mutex
+    {
+        Store db = Store::memory();
+        db.reset(Map{{"tasks", Vec{"a", "b", "c"}}, {"hits", 0}});
+
+        // a Value has no tie to the Store, and can be read from any thread
+        const Value snapshot = materialize(db.deref());
+        std::atomic<uint64_t> counted{0};
+        {
+            std::vector<std::thread> workers;
+            for (int w = 0; w < 4; w++) {
+                workers.emplace_back([&] {
+                    for (int i = 0; i < 1000; i++) counted += count(get(snapshot, "tasks"));
+                });
+            }
+            // meanwhile the Store moves on
+            for (int i = 0; i < 100; i++) db.swap(update, "tasks", conj, "more");
+            for (std::thread &worker : workers) worker.join();
+        }
+        CHECK(counted == 4 * 1000 * 3);
+        CHECK(count(db.deref()["tasks"]) == 103);
+
+        // a copy of the bytes, taken on the thread that owns the Store,
+        // becomes another thread's own Store
+        const std::string bytes(db.database().memoryBytes());
+        std::atomic<uint64_t> copied{0};
+        std::thread other([&] {
+            Store copy = Store::memory(bytes);
+            copied = count(copy.deref()["tasks"]);
+        });
+        db.swap(update, "tasks", conj, "after the copy");
+        other.join();
+        CHECK(copied == 103);
+        CHECK(count(db.deref()["tasks"]) == 104);
+
+        // one Store shared under a mutex: every use, reads included
+        std::mutex mutex;
+        std::atomic<int64_t> largestSeen{0};
+        {
+            std::vector<std::thread> workers;
+            for (int w = 0; w < 4; w++) {
+                workers.emplace_back([&] {
+                    for (int i = 0; i < 50; i++) {
+                        const std::lock_guard<std::mutex> lock(mutex);
+                        db.swap(update, "hits", inc);
+                        // take what you need out as a plain C++ value before unlocking
+                        const int64_t hits = get(db.deref(), "hits").as<int64_t>();
+                        if (hits > largestSeen) largestSeen = hits;
+                    }
+                });
+            }
+            for (std::thread &worker : workers) worker.join();
+        }
+        CHECK(get(db.deref(), "hits") == 200);
+        CHECK(largestSeen == 200);
+    }
+}
+
 // The examples in the comments of xitdb-api.hpp.
 static void testHeaderExamples() {
     Store db = Store::memory();
@@ -2583,6 +2727,7 @@ int main() {
     testEmptySources();
     testWriteOrder();
     testLocaleIndependence();
+    testThreads();
     if (failures) {
         std::cerr << failures << " check(s) failed\n";
         return 1;

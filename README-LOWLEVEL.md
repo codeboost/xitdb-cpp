@@ -637,7 +637,7 @@ Only change a replica with `applyReplicated`. If you write to it directly, it no
 
 ## Thread Safety
 
-It is possible to read a database from multiple threads without locks, even while writes are happening. This is a big benefit of immutable databases. However, each thread needs to use its own `Database` instance. Also, keep in mind that writes still need to come from one thread at a time, which is why a `Database` opened for writing holds an exclusive file lock.
+It is possible to read a database from multiple threads without locks, even while writes are happening. This is a big benefit of immutable databases. However, each thread needs to use its own `Database` instance. A single `Database`, and the cursors and collections made from it, must not be used from two threads at once, even if both only read: it has one position in the file, and reading moves it. Also, keep in mind that writes still need to come from one thread at a time, which is why a `Database` opened for writing holds an exclusive file lock.
 
 When a thread or process only reads, open its file in read-only mode:
 
@@ -648,6 +648,8 @@ xitdb::Database reader = xitdb::Database::openFile("main.db", opts);
 ```
 
 Otherwise, opening it could write to the file: an empty file becomes a new database, and so does one whose creation was interrupted. That must not happen while another process is creating the database, or replacing it with `applyReplicated`.
+
+An in-memory database has no file for a second `Database` to open, so it is used from one thread at a time, or shared under a mutex that covers every use. To give another thread its own copy, pass it the bytes: `xitdb::Database::openMemory(bytes)`, with `bytes` copied from `memoryBytes()` on the thread that owns the database.
 
 ## More Examples
 
