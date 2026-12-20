@@ -601,9 +601,10 @@ bool operator!=(const Value &a, const View &b);
 /// Prints the materialized value, as Value does.
 std::ostream &operator<<(std::ostream &out, const View &view);
 
-/// An immutable result of editing a committed View. The source Store must
-/// stay open. Only changed branches are recorded. materialize() detaches
-/// the result, and Store::reset publishes it in one transaction.
+/// An immutable preview or branch of a committed View. Only changed
+/// branches are recorded. Keep every Store the Edit borrows from open.
+/// materialize() detaches the result. Store::reset publishes it in one
+/// transaction if all borrowed data belongs to that Store.
 class Edit {
 public:
     Edit(const View &source);
@@ -617,7 +618,7 @@ public:
     Edit operator[](const Key &key) const;
 
 private:
-    // Only named keys on maps and absolute indexes on sequences.
+    // Names on maps and sets, absolute indexes on sequences.
     struct Less {
         bool operator()(const Key &a, const Key &b) const {
             if (a.is_name() != b.is_name()) return a.is_name();
@@ -632,7 +633,7 @@ private:
 
     std::optional<Key> resolve(const Key &key) const;
     Edit replace(const Key &key, std::shared_ptr<const Edit> child) const;
-    Edit put(const Path &path, size_t depth, const Value &value) const;
+    Edit put(const Path &path, size_t depth, Edit value) const;
     void write(const Draft &target) const;
     friend class Store;
 
@@ -640,6 +641,7 @@ public:
     uint64_t size() const;
     bool contains(const Key &key) const;
     [[nodiscard]] Edit assoc_in(const Path &path, const Value &value) const;
+    [[nodiscard]] Edit assoc_in(const Path &path, const Edit &value) const;
     [[nodiscard]] Edit dissoc(const Key &key) const;
     [[nodiscard]] Edit conj(const Value &value) const;
 };
@@ -1201,8 +1203,15 @@ inline constexpr identical_fn identical{};
 //
 // A Draft is edited in place and returned. assoc, assoc_in, update,
 // update_in, dissoc and conj also accept a Value (returning a new Value)
-// or a committed View or Edit (returning an Edit). Pure updates give the
-// callback the selected Value. Only Store::reset publishes an Edit.
+// or a committed View or Edit (returning an Edit). Use Store::swap to
+// change the current value. Use an Edit for a preview or a branch.
+//
+// On a committed View or Edit, update and update_in pass the selected
+// Edit to the six functions above and to callbacks with an explicit Edit
+// parameter. Otherwise they materialize the selection. As on a Value,
+// generic lambdas get a Value and typed callbacks can ask for a scalar
+// or optional. The return value replaces the selection. An Edit or a
+// committed View can be shared, just as with assoc and assoc_in.
 //
 // A Draft accepts a Value (so any literal), a View, or another Draft:
 //
@@ -1246,6 +1255,7 @@ struct assoc_fn {
     Draft operator()(const Draft &coll, const Key &key, const Draft &val) const;
     [[nodiscard]] Value operator()(const Value &coll, const Key &key, const Value &val) const;
     [[nodiscard]] Edit operator()(const Edit &coll, const Key &key, const Value &val) const;
+    [[nodiscard]] Edit operator()(const Edit &coll, const Key &key, const Edit &val) const;
 };
 inline constexpr assoc_fn assoc{};
 
@@ -1263,6 +1273,7 @@ struct assoc_in_fn {
     Draft operator()(const Draft &coll, const Path &path, const Draft &val) const;
     [[nodiscard]] Value operator()(const Value &coll, const Path &path, const Value &val) const;
     [[nodiscard]] Edit operator()(const Edit &coll, const Path &path, const Value &val) const;
+    [[nodiscard]] Edit operator()(const Edit &coll, const Path &path, const Edit &val) const;
 };
 inline constexpr assoc_in_fn assoc_in{};
 
@@ -1278,7 +1289,8 @@ inline constexpr dissoc_fn dissoc{};
 
 struct update_fn {
     /// Changes the value at `key` by applying `f` to it, with `args` after
-    /// it if there are any. What `f` receives depends on what it accepts:
+    /// it if there are any. On a Draft, what `f` receives depends on what
+    /// it accepts:
     ///
     ///   1. If `f(draft, args...)` is a valid call, `f` gets the Draft for
     ///      that location and changes it in place. Every write function
@@ -3898,10 +3910,10 @@ inline Edit Edit::replace(const Key &key, std::shared_ptr<const Edit> child) con
     return result;
 }
 
-inline Edit Edit::put(const Path &path, size_t depth, const Value &value) const {
-    if (depth == path.size()) return Edit(value);
+inline Edit Edit::put(const Path &path, size_t depth, Edit value) const {
+    if (depth == path.size()) return value;
     const auto &key = path[depth];
-    if (is_nil()) return Edit(Value(Map{})).put(path, depth, value);
+    if (is_nil()) return Edit(Value(Map{})).put(path, depth, std::move(value));
     Key at = key;
     switch (kind()) {
     case Kind::Map:
@@ -3918,26 +3930,33 @@ inline Edit Edit::put(const Path &path, size_t depth, const Value &value) const 
         break;
     default: detail::badKind("assoc", kind());
     }
-    Edit child = depth + 1 == path.size() ? Edit(value) : (*this)[at].put(path, depth + 1, value);
-    return replace(at, std::make_shared<Edit>(std::move(child)));
+    if (depth + 1 < path.size()) value = (*this)[at].put(path, depth + 1, std::move(value));
+    return replace(at, std::make_shared<Edit>(std::move(value)));
 }
 
 inline Edit Edit::assoc_in(const Path &path, const Value &value) const {
+    return put(path, 0, Edit(value));
+}
+
+inline Edit Edit::assoc_in(const Path &path, const Edit &value) const {
     return put(path, 0, value);
 }
 
 inline Edit Edit::dissoc(const Key &key) const {
-    if (is_nil()) return *this;
-    if (kind() != Kind::Map && kind() != Kind::SortedMap) detail::badKind("dissoc", kind());
+    const Kind k = kind();
+    if (k != Kind::Nil && !detail::isMapKind(k)) detail::badKind("dissoc", k);
+    if (!key.is_name()) detail::badKey("dissoc", key, k);
     return contains(key) ? replace(key, nullptr) : *this;
 }
 
 inline Edit Edit::conj(const Value &value) const {
     if (is_nil()) return Edit(Value(Vec{value}));
     if (kind() == Kind::Vec || kind() == Kind::List) return assoc_in({size()}, value);
-    auto add = [&](auto items) { items.insert(value.as<std::string>()); return Edit(Value(std::move(items))); };
-    if (kind() == Kind::Set) return add(materialize().set());
-    if (kind() == Kind::SortedSet) return add(materialize().sorted_set());
+    if (detail::isSetKind(kind())) {
+        Key member(value.as<std::string>());
+        if (contains(member)) return *this;
+        return replace(member, std::make_shared<Edit>(value));
+    }
     detail::badKind("conj", kind());
 }
 
@@ -3970,11 +3989,20 @@ inline Value Edit::materialize() const {
         for (const auto &[key, child] : *changes_) items[key.index()] = child->materialize();
         return Value(std::move(items));
     };
+    auto set = [&](auto members) {
+        if (view) {
+            for (const auto &value : core::seq(*view)) members.insert(value.as<std::string>());
+        }
+        for (const auto &change : *changes_) members.insert(change.first.name());
+        return Value(std::move(members));
+    };
     switch (kind()) {
     case Kind::Map: return map(owned ? owned->map() : Map{});
     case Kind::SortedMap: return map(owned ? owned->sorted_map() : SortedMap{});
     case Kind::Vec: return sequence(owned ? owned->vec() : Vec{});
     case Kind::List: return sequence(owned ? owned->list() : List{});
+    case Kind::Set: return set(owned ? owned->set() : Set{});
+    case Kind::SortedSet: return set(owned ? owned->sorted_set() : SortedSet{});
     default: detail::badKind("materialize", kind());
     }
 }
@@ -3982,6 +4010,10 @@ inline Value Edit::materialize() const {
 inline void Edit::write(const Draft &target) const {
     std::visit([&](const auto &v) { core::assoc_in(target, {}, v); }, base_);
     if (!changes_) return;
+    if (detail::isSetKind(kind())) {
+        for (const auto &change : *changes_) core::conj(target, change.first.name());
+        return;
+    }
     for (const auto &[key, child] : *changes_) {
         if (child) child->write(target[key]);
         else core::dissoc(target, key);
@@ -3994,16 +4026,42 @@ inline View Store::reset(const Edit &edit) {
 
 namespace detail {
 
-// As with Draft updates, a typed callback may request a scalar or optional.
-template <class F, class... Args>
-Value pureUpdate(Value old, F &f, Args &&...args) {
-    if constexpr (std::is_invocable_v<F &, Value, Args...>) {
-        return f(std::move(old), std::forward<Args>(args)...);
-    } else if constexpr (HasFirstParam<Callable<F>>::value) {
-        using P = std::remove_cv_t<std::remove_reference_t<typename FirstParam<Callable<F>>::type>>;
-        return f(old.as<P>(), std::forward<Args>(args)...);
+// Don't probe a generic lambda with an Edit. Its body may only work for Value.
+template <class F>
+inline constexpr bool isEditFunction = std::is_same_v<F, assoc_fn> || std::is_same_v<F, assoc_in_fn> ||
+                                       std::is_same_v<F, dissoc_fn> || std::is_same_v<F, conj_fn> ||
+                                       std::is_same_v<F, update_fn> || std::is_same_v<F, update_in_fn>;
+
+template <class T, class F, class... Args>
+T pureUpdate(T old, F &f, Args &&...args) {
+    auto call = [&](auto &&arg) -> T {
+        using R = std::decay_t<std::invoke_result_t<F &, decltype(arg), Args...>>;
+        if constexpr (std::is_void_v<R> || std::is_same_v<R, Draft>) {
+            static_assert(AlwaysFalse<R>::value, "xitdb: a pure update must return a replacement, not void or a Draft");
+        } else {
+            // Direct construction keeps an Edit or borrows a View on the Edit path.
+            return T(f(std::forward<decltype(arg)>(arg), std::forward<Args>(args)...));
+        }
+    };
+    auto value = [&]() -> Value {
+        if constexpr (std::is_same_v<T, Edit>) return old.materialize();
+        else return std::move(old);
+    };
+    using Fn = Callable<F>;
+    if constexpr (std::is_same_v<T, Edit> && isEditFunction<Fn>) {
+        return call(std::move(old));
+    } else if constexpr (HasFirstParam<Fn>::value) {
+        using A = typename FirstParam<Fn>::type;
+        using P = std::remove_cv_t<std::remove_reference_t<A>>;
+        if constexpr (std::is_same_v<T, Edit> && std::is_same_v<P, Edit>) {
+            return call(std::forward<A>(old));
+        } else if constexpr (isConvertTarget<P>() && !std::is_same_v<P, Value>) {
+            return call(old.template as<P>());
+        } else {
+            return call(value());
+        }
     } else {
-        static_assert(AlwaysFalse<F>::value, "xitdb: pure update needs a function from Value to Value");
+        return call(value());
     }
 }
 
@@ -4027,10 +4085,16 @@ inline Value assoc_fn::operator()(const Value &coll, const Key &key, const Value
 inline Edit assoc_fn::operator()(const Edit &coll, const Key &key, const Value &val) const {
     return coll.assoc_in({key}, val);
 }
+inline Edit assoc_fn::operator()(const Edit &coll, const Key &key, const Edit &val) const {
+    return coll.assoc_in({key}, val);
+}
 inline Value assoc_in_fn::operator()(const Value &coll, const Path &path, const Value &val) const {
     return Edit(coll).assoc_in(path, val).materialize();
 }
 inline Edit assoc_in_fn::operator()(const Edit &coll, const Path &path, const Value &val) const {
+    return coll.assoc_in(path, val);
+}
+inline Edit assoc_in_fn::operator()(const Edit &coll, const Path &path, const Edit &val) const {
     return coll.assoc_in(path, val);
 }
 inline Value dissoc_fn::operator()(const Value &coll, const Key &key) const {
@@ -4051,7 +4115,7 @@ inline Value update_fn::operator()(const Value &coll, const Key &key, F &&f, Arg
 }
 template <class F, class... Args>
 inline Edit update_fn::operator()(const Edit &coll, const Key &key, F &&f, Args &&...args) const {
-    return assoc(coll, key, detail::pureUpdate(coll[key].materialize(), f, std::forward<Args>(args)...));
+    return assoc(coll, key, detail::pureUpdate(coll[key], f, std::forward<Args>(args)...));
 }
 template <class F, class... Args>
 inline Value update_in_fn::operator()(const Value &coll, const Path &path, F &&f, Args &&...args) const {
@@ -4059,8 +4123,7 @@ inline Value update_in_fn::operator()(const Value &coll, const Path &path, F &&f
 }
 template <class F, class... Args>
 inline Edit update_in_fn::operator()(const Edit &coll, const Path &path, F &&f, Args &&...args) const {
-    auto old = get_in(coll, path).materialize();
-    return assoc_in(coll, path, detail::pureUpdate(std::move(old), f, std::forward<Args>(args)...));
+    return assoc_in(coll, path, detail::pureUpdate(get_in(coll, path), f, std::forward<Args>(args)...));
 }
 
 } // namespace core

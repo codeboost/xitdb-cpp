@@ -2705,6 +2705,8 @@ static void testPureEdits() {
     CHECK_THROWS(assoc(Vec{1}, 2, 1), std::out_of_range);
     CHECK_THROWS(assoc(Vec{1}, -2, 1), std::out_of_range);
     CHECK_THROWS(assoc_in(initial, {"new", 0}, 42), TypeError);
+    CHECK_THROWS(dissoc(Value(nil), 0), TypeError);
+    CHECK_THROWS(dissoc(Edit(Value(nil)), 0), TypeError);
     CHECK(assoc_in(initial, {}, 7) == 7);
 
     Store db = Store::memory();
@@ -2755,8 +2757,129 @@ static void testPureEdits() {
     });
 }
 
+static void testEditUpdates() {
+    Store db = Store::memory();
+    View old = db.reset(Map{{"events", Vec{Map{{"n", 1}}, Vec{2}}},
+                            {"lines", List{Map{{"n", 3}}, Vec{4}}}});
+    auto events = update(old, "events", conj, 5);
+    auto both = update(events, "lines", conj, 6);
+    View saved = db.reset(both);
+    CHECK(saved["events"][2] == Value(5));
+    CHECK(saved["lines"][2] == Value(6));
+    CHECK(saved["lines"].kind() == Kind::List);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(identical(old["events"][i], saved["events"][i]));
+        CHECK(identical(old["lines"][i], saved["lines"][i]));
+    }
+
+    auto more = update_in(both, {"events"}, [](Edit e, int n) { return conj(e, n); }, 7);
+    CHECK(count(more["events"]) == 4);
+    CHECK(identical(db.reset(more)["events"][0], old["events"][0]));
+    auto generic = update(more, "lines", [](auto lines) {
+        static_assert(std::is_same_v<decltype(lines), Value>);
+        return lines.list().size();
+    });
+    CHECK(generic["lines"].as<int>() == 3);
+    auto copy = update(generic, "copy", [&](Value) { return old["lines"]; });
+    CHECK(identical(db.reset(copy)["copy"], old["lines"]));
+
+    auto missing = [](std::optional<Value> v) { return !v; };
+    CHECK(update(old, "x", missing)["x"].as<bool>());
+    CHECK(update_in(old, {"x"}, missing)["x"].as<bool>());
+    CHECK(get(update(Map{}, "x", missing), "x") == true);
+    CHECK(get(update_in(Map{}, {"x"}, missing), "x") == true);
+
+    auto nested = update(old, "events", update_in, Path{0}, assoc, "x", 1);
+    auto changed = update_in(nested, {"events"}, update, 0, dissoc, "n");
+    auto added = update(changed, "events", assoc_in, Path{0, "y"}, 2);
+    CHECK(materialize(added["events"][0]) == Value(Map{{"x", 1}, {"y", 2}}));
+    CHECK(identical(db.reset(added)["events"][1], old["events"][1]));
+}
+
+static void testEditGrafts() {
+    Store db = Store::memory();
+    View old = db.reset(Map{{"child", Map{{"items", Vec{1, 2}}}}});
+    auto child = assoc(old["child"], "extra", nil);
+    auto parent = assoc_in(old, {"child"}, child);
+    auto branch = assoc(parent, "copy", old["child"]);
+    CHECK(count(branch) == 2);
+    CHECK(count(branch["child"]) == 2);
+    CHECK(count(assoc_in(old, {}, child)) == 2);
+    View saved = db.reset(branch);
+    CHECK(contains(saved["child"], "extra"));
+    CHECK(identical(saved["child"]["items"], old["child"]["items"]));
+    CHECK(identical(saved["copy"], old["child"]));
+
+    Store other = Store::memory();
+    auto foreign = assoc(branch, "foreign", other.reset(Vec{3}));
+    CHECK_THROWS(db.reset(foreign), UsageError);
+    CHECK(db.count() == 2);
+    CHECK(identical(db.deref(), saved));
+}
+
+static void testEditSets() {
+    Store db = Store::memory();
+    for (Value initial : {Value(Set{"a"}), Value(SortedSet{"a"})}) {
+        View old = db.reset(initial);
+        auto added = conj(conj(old, "a"), "b");
+        auto edited = conj(conj(added, "c"), "b");
+        CHECK(count(added) == 2);
+        CHECK(!contains(added, "c"));
+        CHECK(count(edited) == 3);
+        CHECK(!contains(edited, "missing"));
+        CHECK(get(edited, "missing").is_nil());
+        CHECK_THROWS(conj(edited, 1), TypeError);
+        CHECK_THROWS(assoc_in(edited, {"b"}, "x"), TypeError);
+        Value value = materialize(edited);
+        CHECK(value.kind() == initial.kind());
+        CHECK(value == Value(Set{"a", "b", "c"}));
+        CHECK(conj(initial, "b") == materialize(added));
+        View saved = db.reset(edited);
+        CHECK(saved.kind() == initial.kind());
+        CHECK(saved == value);
+        CHECK(count(saved) == count(edited));
+        for (auto member : {"a", "b", "c"}) {
+            CHECK(contains(edited, member));
+            CHECK(get(edited, member).as<std::string>() == member);
+            CHECK(get(saved, member) == Value(member));
+        }
+    }
+}
+
+static void testEditAppendSize() {
+    Vec events;
+    Set tags;
+    for (int i = 0; i < 10000; ++i) {
+        events.emplace_back(i);
+        tags.insert(std::to_string(i));
+    }
+    Store db = Store::memory();
+    View old = db.reset(Map{{"events", std::move(events)}, {"tags", std::move(tags)}});
+    auto bytes = [&] { return db.database().memoryBytes().size(); };
+    auto check = [&](const Key &key, const Value &item) {
+        db.reset(old);
+        size_t before = bytes();
+        db.swap(update, key, conj, item);
+        const size_t draftBytes = bytes() - before;
+        db.reset(old);
+        auto branch = update(old, key, conj, item);
+        before = bytes();
+        View saved = db.reset(branch);
+        const size_t editBytes = bytes() - before;
+        CHECK(count(saved[key]) == 10001);
+        CHECK(editBytes <= 4 * draftBytes);
+        CHECK(editBytes < 16384);
+    };
+    check("events", 10000);
+    check("tags", "new");
+}
+
 int main() {
     testPureEdits();
+    testEditUpdates();
+    testEditGrafts();
+    testEditSets();
+    testEditAppendSize();
     testValueKinds();
     testValueEquality();
     testBraces();

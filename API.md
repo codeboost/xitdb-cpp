@@ -575,17 +575,30 @@ View saved = db.reset(preview);                 // one new moment
 bool shared = identical(original["audit"], saved["audit"]);
 ```
 
-An `Edit` supports `get`, `get_in`, indexing, `count`, `contains` and `materialize`.
-Use `materialize(preview)` to get an independent `Value` before closing the store,
-passing data to another thread or copying to another store. Edits use the original
-snapshot even when a newer moment exists. Resetting an edit replaces the current
-root with that branch. It does not merge concurrent changes.
+Use `swap` to change the current value. Use an `Edit` for a preview or a branch.
+It keeps its original snapshot even when a newer moment exists. `reset` replaces
+the current root with that branch. It does not merge concurrent changes.
 
-Pure updates call the function with the selected `Value` or a requested scalar
-type, and use its return value as the replacement. Updating a collection this
-way materializes that collection. Prefer a deeper path to change one leaf.
+An `Edit` supports `get`, `get_in`, indexing, `count`, `contains` and `materialize`.
+On a committed `View` or an `Edit`, `assoc` and `assoc_in` can put another `Edit` or
+committed `View` in place without copying its data. Keep every Store the Edit
+borrows from open. If any data belongs to another Store, `reset` throws
+`UsageError`. Use `materialize(preview)` to get an independent `Value` before
+closing a Store, passing data to another thread or copying to another Store.
+
+On a committed `View` or an `Edit`, `update` and `update_in` pass the selected
+`Edit` to the six functions above and to functions whose first parameter is
+explicitly `Edit`. So `update(original, "audit", conj, 3)` records just the
+addition. This works for sets too. Other callbacks materialize the selection.
+As on a `Value`, generic lambdas get a `Value`. Typed callbacks can ask for
+a scalar or `std::optional<T>`.
+
+A pure update must return a replacement. It cannot return `void` or a `Draft`.
+When editing a snapshot, returning an `Edit` or a committed `View` preserves
+sharing. A returned `Value` is written in full.
+
 Each new edit copies the table of changed keys at each level on its path.
-Adding to a set copies the set. For many writes in one pass, use a `Draft`.
+For many writes in one pass, use a `Draft`.
 
 ### Transaction functions
 
