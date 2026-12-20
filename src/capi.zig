@@ -980,6 +980,13 @@ const IterStart = union(enum) {
     key: []const u8,
 };
 
+// Zig 0.17 can reserve stack space for all backend/start combinations
+// in iterOpen at once. Isolate each initializer to fit small worker stacks.
+noinline fn initIter(iter: *Iter, comptime kind: xitdb.DatabaseKind, comptime init: anytype, args: anytype) !void {
+    const state = try @call(.auto, init, args);
+    iter.state = @unionInit(@FieldType(Iter, "state"), @tagName(kind), state);
+}
+
 fn iterOpen(cursor: Cursor, start: IterStart) !*Iter {
     const handle = cursor.db orelse return error.NullPointer;
     const iter = try allocator.create(Iter);
@@ -988,20 +995,17 @@ fn iterOpen(cursor: Cursor, start: IterStart) !*Iter {
         inline else => |*db, kind| {
             const ZigIter = DB(kind).Cursor(.read_only).Iter;
             const zig_cursor = try snapshot(kind, db, cursor);
-            const zig_iter = switch (start) {
-                .beginning => try ZigIter.init(zig_cursor),
+            iter.handle = handle;
+            switch (start) {
+                .beginning => try initIter(iter, kind, ZigIter.init, .{zig_cursor}),
                 .index => |index| switch (zig_cursor.slot_ptr.slot.tag) {
-                    .none, .array_list => try ZigIter.initArrayListFromIndex(zig_cursor, index),
-                    .linked_array_list => try ZigIter.initLinkedArrayListFromIndex(zig_cursor, index),
-                    .sorted_map, .sorted_set => try ZigIter.initSortedFromIndex(zig_cursor, index),
+                    .none, .array_list => try initIter(iter, kind, ZigIter.initArrayListFromIndex, .{ zig_cursor, index }),
+                    .linked_array_list => try initIter(iter, kind, ZigIter.initLinkedArrayListFromIndex, .{ zig_cursor, index }),
+                    .sorted_map, .sorted_set => try initIter(iter, kind, ZigIter.initSortedFromIndex, .{ zig_cursor, index }),
                     else => return error.UnexpectedTag,
                 },
-                .key => |key| try ZigIter.initSortedFromKey(zig_cursor, key),
-            };
-            iter.* = .{
-                .handle = handle,
-                .state = @unionInit(@FieldType(Iter, "state"), @tagName(kind), zig_iter),
-            };
+                .key => |key| try initIter(iter, kind, ZigIter.initSortedFromKey, .{ zig_cursor, key }),
+            }
         },
     }
     return iter;
