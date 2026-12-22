@@ -930,7 +930,7 @@ already do. That makes the two layers readable by each other.
 | list | `LinkedArrayList` |
 | string | Bytes, with no format tag. |
 | int, uint, float | `Int`, `Uint`, `Float` |
-| bool | The one character `1` or `0`, with the format tag `bl`. |
+| bool | `#t` or `#f`, with the format tag `bl`, as in xitdb-clj. |
 | nil | A slot with `Tag::None`. A stored nil is a slot that exists; a missing value has none. |
 
 So data written with `map.put(sha1("alice"), xitdb::Uint{100})` reads as
@@ -942,10 +942,21 @@ low-level API can produce and this one doesn't:
 - A map entry whose key was never stored (`put` without `putKey`) can be read with `get`,
   `contains`, `count` and `vals`. `entries`, `keys` and `materialize` throw `TypeError`,
   since there is no key to give. Writing such a key through this API stores it.
-- Only short bytes tagged `bl` holding `1` or `0` are a bool. Bytes with any other format
+- Only short bytes tagged `bl` holding `#t` or `#f` are a bool, or `1` or `0`, which earlier versions of this API wrote. Bytes with any other format
   tag, or any other content, read as a string.
 
 As in the low-level API, a map finds an entry by the SHA-1 of its key alone.
+
+Files whose keys or strings are stored another way can be read and written through a `Codec`.
+It maps names to their hashes and stored forms:
+
+```cpp
+Store db = Store::open("app.db");
+db.use_codec(codec);    // codec is an instance of your subclass, and outlives db
+```
+
+Names are still byte strings in this API, so a codec needs a distinct name for each stored key.
+Sorted maps and sorted sets don't use it, since their order comes from the bytes of the name.
 
 ## Function reference
 

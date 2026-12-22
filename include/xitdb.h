@@ -256,6 +256,14 @@ xitdb_result xitdb_freeze(xitdb_db *db);
 void xitdb_header(xitdb_db *db, xitdb_header_info *out);
 
 /*
+ * A pointer for the caller's own use, NULL until it is set. xitdb never
+ * reads what it points at, and it isn't stored in the file. The high-level
+ * C++ API keeps the Store's codec here.
+ */
+void xitdb_set_userdata(xitdb_db *db, void *userdata);
+void *xitdb_userdata(const xitdb_db *db);
+
+/*
  * The contents of an in-memory database. The pointer is invalidated by the
  * next write.
  */

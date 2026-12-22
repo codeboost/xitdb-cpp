@@ -1633,7 +1633,10 @@ static void testInterop() {
             moment.put(sha1("tagged"), Bytes{"hi", FormatTag{'a', 'b'}});
             moment.put(sha1("long-tagged"), Bytes{std::string(50, 'z'), FormatTag{'b', 'l'}});
             moment.put(sha1("not-bool"), Bytes{"2", FormatTag{'b', 'l'}});
-            moment.put(sha1("bool"), Bytes{"1", FormatTag{'b', 'l'}});
+            moment.put(sha1("old-true"), Bytes{"1", FormatTag{'b', 'l'}});
+            moment.put(sha1("old-false"), Bytes{"0", FormatTag{'b', 'l'}});
+            moment.put(sha1("bool"), Bytes{"#t", FormatTag{'b', 'l'}});
+            moment.put(sha1("bool-false"), Bytes{"#f", FormatTag{'b', 'l'}});
         });
     }
     Store db(std::move(raw));
@@ -1643,7 +1646,9 @@ static void testInterop() {
     CHECK(get(m, "alice").as<uint64_t>() == 100);
     CHECK(contains(m, "bob"));
     CHECK(!contains(m, "carol"));
-    CHECK(count(m) == 8);
+    CHECK(count(m) == 11);
+    CHECK(get(m, "bool").as<bool>() && !get(m, "bool-false").as<bool>());
+    CHECK(get(m, "old-true").as<bool>() && !get(m, "old-false").as<bool>());
     CHECK(!empty(m));
     uint64_t total = 0;
     for (View v : vals(m)) {
@@ -1700,7 +1705,7 @@ static void testInterop() {
     CHECK(get(db.deref(), "carol").as<int>() == 7);
     CHECK(get(db.deref(), "alice").as<uint64_t>() == 1);
     CHECK(!contains(db.deref(), "bob"));
-    CHECK(count(db.deref()) == 8);
+    CHECK(count(db.deref()) == 11);
     CHECK(get(db.deref(), "tags").cursor()->tag() == Tag::HashSet);
     CHECK(materialize(get(db.deref(), "tags")) == Value(Set{"y"}));
     CHECK(get(db.deref(), "named").cursor()->tag() == Tag::HashMap);
@@ -1731,7 +1736,7 @@ static void testInterop() {
     CHECK(map.getCursor(sha1("s"))->readBytes() == "str");
     CHECK(!map.getCursor(sha1("s"))->readBytesObject().formatTag);
     const BytesObject b = map.getCursor(sha1("b"))->readBytesObject();
-    CHECK(b.value == "1");
+    CHECK(b.value == "#t");
     CHECK((b.formatTag == FormatTag{'b', 'l'}));
     CHECK(map.getCursor(sha1("nil"))->tag() == Tag::None);
     CHECK(map.getKeyCursor(sha1("n"))->readBytes() == "n");
@@ -2971,6 +2976,118 @@ static void testEditAppendSize() {
     check("tags", "new");
 }
 
+/// Names "i5" are stored as integers, "n" as nil and "s..." as strings, each
+/// kind with its own hash.
+struct TypedNames : Codec {
+    Hash hash(std::string_view name) const override { return sha1("typed:" + std::string(name)); }
+    void write(WriteCursor cursor, std::string_view name) const override {
+        if (name == "n") {
+            cursor.write(Data());
+        } else if (name[0] == 'i') {
+            cursor.write(Int{std::stoll(std::string(name.substr(1)))});
+        } else if (name[0] == 's') {
+            cursor.write(Bytes{name.substr(1)});
+        } else {
+            throw std::invalid_argument("unsupported name");
+        }
+    }
+    std::string read(const ReadCursor &cursor) const override {
+        if (cursor.tag() == Tag::None) return "n";
+        if (cursor.tag() == Tag::Int) return "i" + std::to_string(cursor.readInt());
+        return "s" + cursor.readBytes();
+    }
+};
+
+static void testCodec() {
+    static const TypedNames codec;
+    const std::array<char, 4> id{'t', 'y', 'p', '1'};
+    Store db = Store::memory({}, id);
+    db.use_codec(codec);
+    CHECK(db.database().header().hashId == id);
+
+    const Value typed = Map{{"i5", "sfive"},
+                            {"s5", true},
+                            {"n", false},
+                            {"sset", Set{"i1", "s1", "n"}},
+                            {"ssorted", SortedMap{{"raw", 1}}},
+                            {"smembers", SortedSet{"raw"}},
+                            {"slist", List{"sx", 2}}};
+    db.reset(typed);
+    View m = db.deref();
+    CHECK(m.materialize() == typed);
+    CHECK(count(m) == 7);
+    CHECK(keys(m).size() == 7);
+    CHECK(get(m, "i5").as<std::string>() == "sfive");
+    CHECK(get(m, "s5").as<bool>());
+    CHECK(contains(m, "n") && contains(get(m, "sset"), "n") && contains(get(m, "sset"), "i1"));
+    CHECK(!contains(m, "i6") && !contains(get(m, "sset"), "i2"));
+    CHECK(get(get(m, "ssorted"), "raw").as<int64_t>() == 1);
+    CHECK(contains(get(m, "smembers"), "raw"));
+
+    // what is stored
+    const auto low = m.cursor();
+    CHECK(low->readPath({path::hashMapGetKey(codec.hash("i5"))})->readInt() == 5);
+    CHECK(low->readPath({path::hashMapGetValue(codec.hash("i5"))})->readBytes() == "five");
+    CHECK(low->readPath({path::hashMapGetValue(codec.hash("s5"))})->readBytes() == "#t");
+    CHECK(!low->readPath({path::hashMapGetKey(sha1("i5"))}));
+
+    db.transact([](Draft d) {
+        dissoc(d, "n");
+        assoc_in(d, {"snew", "i7"}, "sx");
+        conj(d["sset"], "i9");
+        disj(d["sset"], "i1");
+        into(d["scopy"], Set{});
+        conj(d["sset"], "i9");
+        merge(d["snew"], d["snew"].view());
+    });
+    CHECK(get_in(db.deref(), {"snew", "i7"}) == Value("sx"));
+    CHECK(get(db.deref(), "sset").materialize() == Value(Set{"i9", "s1", "n"}));
+    CHECK(!contains(db.deref(), "n"));
+
+    CHECK(Edit(get(db.deref(), "sset")).conj("i4").materialize() == Value(Set{"i4", "i9", "s1", "n"}));
+    CHECK(Edit(db.deref()).assoc_in({"i5"}, "s!").materialize().map().at("i5") == Value("s!"));
+    const Edit edit = Edit(db.deref()).assoc_in({"sset2"}, Set{"i3"}).assoc_in({"i8"}, false).dissoc("i5");
+    db.reset(edit);
+    CHECK(contains(get(db.deref(), "sset2"), "i3") && !get(db.deref(), "i8").as<bool>());
+    CHECK(!contains(db.deref(), "i5"));
+
+    // a rejected name aborts the transaction, and other databases are unaffected
+    const uint64_t before = db.count();
+    CHECK_THROWS(db.transact([](Draft d) {
+        assoc(d, "sa", 1);
+        assoc(d, "?", 1);
+    }),
+                 std::invalid_argument);
+    CHECK(db.count() == before && !contains(db.deref(), "sa"));
+    Store plain = Store::memory({}, id);
+    plain.reset(Map{{"i5", true}});
+    CHECK(plain.deref().cursor()->readPath({path::hashMapGetKey(sha1("i5"))})->readBytes() == "i5");
+
+    // the codec stays with a moved Store and its Views
+    m = db.deref();
+    Store moved = std::move(db);
+    CHECK(contains(m, "s5") && contains(moved.deref(), "s5"));
+
+    // uncounted collections, wherever they are created
+    struct Uncounted : TypedNames {
+        bool counted() const override { return false; }
+    };
+    static const Uncounted uncounted;
+    Store loose = Store::memory();
+    loose.use_codec(uncounted);
+    loose.transact([](Draft d) {
+        assoc_in(d, {"sa", "sb"}, Map{{"sc", Set{"i1"}}, {"sd", Map{}}});
+        merge(d["se"], Map{{"i1", 1}});
+        merge(d["sf"], d["se"].view());
+    });
+    const View l = loose.deref();
+    CHECK(l.cursor()->tag() == Tag::HashMap && count(l) == 3);
+    for (const Path &path : {Path{"sa"}, Path{"sa", "sb"}, Path{"sa", "sb", "sd"}, Path{"se"}, Path{"sf"}})
+        CHECK(get_in(l, path).cursor()->tag() == Tag::HashMap);
+    CHECK(get_in(l, {"sa", "sb", "sc"}).cursor()->tag() == Tag::HashSet);
+    CHECK(get(l, "sf").materialize() == Value(Map{{"i1", 1}}));
+}
+
 int main() {
     testPureEdits();
     testEditUpdates();
@@ -3000,6 +3117,7 @@ int main() {
     testStoreMove();
     testFiles();
     testInterop();
+    testCodec();
     testLarge();
     testGuide();
     testGuideConcepts();

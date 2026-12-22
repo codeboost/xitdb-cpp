@@ -1133,9 +1133,12 @@ public:
 
     /// Creates an in-memory database, optionally starting with the
     /// contents of an existing one (see memoryBytes). The bytes are copied.
-    static Database openMemory(std::string_view bytes = {}) {
+    /// `hashId` names the hash algorithm in the header of a new one.
+    static Database openMemory(std::string_view bytes = {}, const std::array<char, 4> &hashId = {'s', 'h', 'a', '1'}) {
+        char id[4];
+        std::memcpy(id, hashId.data(), 4);
         xitdb_db *db = nullptr;
-        detail::check(xitdb_open_memory(detail::bytePtr(bytes), bytes.size(), nullptr, &db));
+        detail::check(xitdb_open_memory(detail::bytePtr(bytes), bytes.size(), &id, &db));
         return Database(db);
     }
 

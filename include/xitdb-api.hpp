@@ -51,6 +51,7 @@
 #include "xitdb.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -168,6 +169,35 @@ struct Nil {};
 /// The value that means "nothing". Reading a missing key gives nil rather
 /// than failing, so lookups chain without checks. nil can also be stored.
 inline constexpr Nil nil{};
+
+// codecs
+
+/// How strings and the names of map keys and set members are stored,
+/// for reading and writing files whose conventions differ from this API's.
+/// See Store::use_codec. Without one, a name is stored as its bytes, and
+/// hashed with sha1().
+///
+/// A name stays a byte string in this API, whatever it is stored as. For
+/// example, a codec can use "i5" for a key that is stored as the integer 5,
+/// under a hash of its own. Each stored form must have exactly one name.
+///
+/// The names of sorted maps and sorted sets don't go through the codec:
+/// their bytes decide the order, so they are stored as they are.
+class Codec {
+public:
+    virtual ~Codec() = default;
+    /// Where the entry for `name` is in a hash map or hash set.
+    virtual Hash hash(std::string_view name) const = 0;
+    /// Writes a name, or a Value that is a string. Throw to reject it, which
+    /// aborts the transaction.
+    virtual void write(WriteCursor cursor, std::string_view name) const = 0;
+    /// The inverse of write. A name can be stored as any kind of value, nil
+    /// included, so `cursor` may point at anything. A string Value is always
+    /// read from bytes.
+    virtual std::string read(const ReadCursor &cursor) const = 0;
+    /// Whether new hash maps and hash sets store their count.
+    virtual bool counted() const { return true; }
+};
 
 // keys and paths
 
@@ -849,7 +879,8 @@ public:
 
     /// Creates an in-memory database, optionally starting with the bytes
     /// of an existing one (see Database::memoryBytes).
-    static Store memory(std::string_view bytes = {});
+    /// `hash_id` names the hash algorithm in the header of a new one.
+    static Store memory(std::string_view bytes = {}, const std::array<char, 4> &hash_id = {'s', 'h', 'a', '1'});
 
     /// Takes over a Database that is already open. Throws
     /// xitdb::Error("UnexpectedTag") if its top-level value is something
@@ -862,6 +893,12 @@ public:
     /// applyReplicated) are seen at once.
     Database &database();
     const Database &database() const;
+
+    /// Reads and writes names and strings through `codec` from now
+    /// on. Choose it right after opening, for example from the hash ID in
+    /// `database().header()`. The codec must outlive the Store. It isn't
+    /// recorded in the file, and a compacted copy has to be given it again.
+    void use_codec(const Codec &codec);
 
     /// The number of moments. 0 for a new database.
     uint64_t count() const;
@@ -2183,6 +2220,40 @@ inline const char *tagName(Tag tag) {
 
 inline constexpr FormatTag boolFormatTag{'b', 'l'};
 
+/// The codec of the database `cursor` is in, or null for the plain format.
+inline const Codec *codecOf(const ReadCursor &cursor) {
+    return static_cast<const Codec *>(xitdb_userdata(cursor.raw().db));
+}
+
+/// Whether a new hash map or hash set at `cursor` stores its count.
+inline bool countedAt(const ReadCursor &cursor) {
+    const Codec *codec = codecOf(cursor);
+    return !codec || codec->counted();
+}
+
+/// Where `name` is in the hash map or hash set at `coll`.
+inline Hash hashName(const ReadCursor &coll, std::string_view name) {
+    const Codec *codec = codecOf(coll);
+    return codec ? codec->hash(name) : sha1(name);
+}
+
+inline void writeName(const WriteCursor &cursor, std::string_view name) {
+    if (const Codec *codec = codecOf(cursor)) {
+        codec->write(cursor, name);
+    } else {
+        WriteCursor(cursor).write(Bytes{name});
+    }
+}
+
+inline std::string readName(const ReadCursor &cursor) {
+    const Codec *codec = codecOf(cursor);
+    return codec ? codec->read(cursor) : cursor.readBytes();
+}
+
+/// Whether the bytes of a bool mean true. They are `#t` and `#f`, as in
+/// xitdb-clj. Files written before that was so have `1` and `0`.
+inline bool isTrueText(std::string_view text) { return text == "1" || text == "#t"; }
+
 /// The kind of the value a cursor points at, whose slot is `slot`.
 inline Kind kindOf(const ReadCursor &cursor, const Slot &slot) {
     switch (slot.tag) {
@@ -2194,7 +2265,7 @@ inline Kind kindOf(const ReadCursor &cursor, const Slot &slot) {
     case Tag::ShortBytes: {
         // a bool is short, so only short bytes need to be read to tell
         const BytesObject bytes = cursor.readBytesObject();
-        const bool isBool = bytes.formatTag == boolFormatTag && (bytes.value == "1" || bytes.value == "0");
+        const bool isBool = bytes.formatTag == boolFormatTag && (isTrueText(bytes.value) || bytes.value == "0" || bytes.value == "#f");
         return isBool ? Kind::Bool : Kind::String;
     }
     case Tag::ArrayList: return Kind::Vec;
@@ -2216,18 +2287,20 @@ inline Kind kindOf(const std::optional<ReadCursor> &cursor) { return cursor ? ki
 inline Value readScalar(const ReadCursor &cursor, Kind kind) {
     switch (kind) {
     case Kind::Nil: return Value();
-    case Kind::Bool: return Value(cursor.readBytes() == "1");
+    case Kind::Bool: return Value(isTrueText(cursor.readBytes()));
     case Kind::Int: return Value(cursor.readInt());
     case Kind::Uint: return Value(cursor.readUint());
     case Kind::Float: return Value(cursor.readFloat());
-    case Kind::String: return Value(cursor.readBytes());
+    case Kind::String: return Value(readName(cursor));
     default: typeError(std::string("expected a scalar, got a ") + kind_name(kind));
     }
 }
 
 /// The name a map entry was stored under. Throws TypeError for an entry
-/// written by the low-level API without its key.
-inline std::string entryKey(const char *op, const KeyValuePair &pair) {
+/// written by the low-level API without its key, unless a codec can name it.
+inline std::string entryKey(const char *op, const ReadCursor &entry, const KeyValuePair &pair) {
+    const Codec *codec = entry.tag() == Tag::SortedKvPair ? nullptr : codecOf(entry);
+    if (codec) return codec->read(pair.keyCursor);
     if (pair.keyCursor.tag() == Tag::None) {
         typeError(std::string(op) + ": a map entry has no stored key (it was written with put but not putKey)");
     }
@@ -2243,11 +2316,11 @@ inline std::optional<ReadCursor> readStep(const char *op, const std::optional<Re
     case Tag::HashMap:
     case Tag::CountedHashMap:
         if (!key.is_name()) badKey(op, key, Kind::Map);
-        return cursor->readPath({path::hashMapGetValue(sha1(key.name()))});
+        return cursor->readPath({path::hashMapGetValue(hashName(*cursor, key.name()))});
     case Tag::HashSet:
     case Tag::CountedHashSet:
         if (!key.is_name()) badKey(op, key, Kind::Set);
-        return cursor->readPath({path::hashMapGetKey(sha1(key.name()))});
+        return cursor->readPath({path::hashMapGetKey(hashName(*cursor, key.name()))});
     case Tag::SortedMap:
         if (!key.is_name()) badKey(op, key, Kind::SortedMap);
         return cursor->readPath({path::sortedMapGetValue(key.name())});
@@ -2297,7 +2370,7 @@ inline Value materializeCursor(const std::optional<ReadCursor> &cursor) {
         std::map<std::string, Value, std::less<>> entries;
         for (const ReadCursor &entry : cursor->iterator()) {
             const KeyValuePair pair = entry.readKeyValuePair();
-            entries.emplace(entryKey("materialize", pair), materializeCursor(pair.valueCursor));
+            entries.emplace(entryKey("materialize", entry, pair), materializeCursor(pair.valueCursor));
         }
         if (kind == Kind::Map) {
             Map map;
@@ -2311,7 +2384,10 @@ inline Value materializeCursor(const std::optional<ReadCursor> &cursor) {
     case Kind::Set:
     case Kind::SortedSet: {
         std::set<std::string, std::less<>> members;
-        for (const ReadCursor &entry : cursor->iterator()) members.insert(entry.readKeyValuePair().keyCursor.readBytes());
+        for (const ReadCursor &entry : cursor->iterator()) {
+            const ReadCursor member = entry.readKeyValuePair().keyCursor;
+            members.insert(kind == Kind::Set ? readName(member) : member.readBytes());
+        }
         if (kind == Kind::Set) {
             Set set;
             set.swap(members);
@@ -2331,11 +2407,11 @@ inline Value materializeCursor(const std::optional<ReadCursor> &cursor) {
 inline void writeValue(WriteCursor cursor, const Value &value) {
     switch (value.kind()) {
     case Kind::Nil: cursor.write(Data()); return;
-    case Kind::Bool: cursor.write(Bytes{value.as<bool>() ? "1" : "0", boolFormatTag}); return;
+    case Kind::Bool: cursor.write(Bytes{value.as<bool>() ? "#t" : "#f", boolFormatTag}); return;
     case Kind::Int: cursor.write(Int{value.as<int64_t>()}); return;
     case Kind::Uint: cursor.write(Uint{value.as<uint64_t>()}); return;
     case Kind::Float: cursor.write(Float{value.as<double>()}); return;
-    case Kind::String: cursor.write(Bytes{Access::stringOf(value)}); return;
+    case Kind::String: writeName(cursor, Access::stringOf(value)); return;
     default: break;
     }
 
@@ -2354,17 +2430,17 @@ inline void writeValue(WriteCursor cursor, const Value &value) {
         return;
     }
     case Kind::Map: {
-        const WriteCountedHashMap map(cursor);
+        const WriteHashMap map = countedAt(cursor) ? WriteHashMap(WriteCountedHashMap(cursor)) : WriteHashMap(cursor);
         for (const auto &[key, val] : value.map()) {
-            const Hash hash = sha1(key);
-            map.putKeyCursor(hash).write(Bytes{key});
+            const Hash hash = hashName(cursor, key);
+            writeName(map.putKeyCursor(hash), key);
             writeValue(map.putCursor(hash), val);
         }
         return;
     }
     case Kind::Set: {
-        const WriteCountedHashSet set(cursor);
-        for (const std::string &member : value.set()) set.putCursor(sha1(member)).write(Bytes{member});
+        const WriteHashSet set = countedAt(cursor) ? WriteHashSet(WriteCountedHashSet(cursor)) : WriteHashSet(cursor);
+        for (const std::string &member : value.set()) writeName(set.putCursor(hashName(cursor, member)), member);
         return;
     }
     case Kind::SortedMap: {
@@ -2389,7 +2465,7 @@ inline WriteCursor openForStep(const char *op, const WriteCursor &cursor, const 
     switch (slot.tag) {
     case Tag::None:
         if (!key.is_name()) typeError(std::string(op) + ": an index can't be used on nil (only a name creates a map)");
-        return cursor.writePath({path::hashMapInit(true, false)});
+        return cursor.writePath({path::hashMapInit(countedAt(cursor), false)});
     case Tag::CountedHashMap:
     case Tag::HashMap:
         if (!key.is_name()) badKey(op, key, Kind::Map);
@@ -2428,9 +2504,9 @@ inline WriteCursor writeStep(const char *op, const WriteCursor &coll, const Key 
     switch (coll.slot().tag) {
     case Tag::CountedHashMap:
     case Tag::HashMap: {
-        const Hash hash = sha1(key.name());
+        const Hash hash = hashName(coll, key.name());
         WriteCursor keyCursor = coll.writePath({path::hashMapGetKey(hash)});
-        if (keyCursor.slot().empty()) keyCursor.write(Bytes{key.name()});
+        if (keyCursor.slot().empty()) writeName(keyCursor, key.name());
         return coll.writePath({path::hashMapGetValue(hash)});
     }
     case Tag::SortedMap: return coll.writePath({path::sortedMapGetValue(key.name())});
@@ -2708,10 +2784,16 @@ inline Store::Store(Database db) : db_(std::move(db)) {
 
 inline Store Store::open(const std::string &path, const FileOptions &opts) { return Store(Database::openFile(path, opts)); }
 
-inline Store Store::memory(std::string_view bytes) { return Store(Database::openMemory(bytes)); }
+inline Store Store::memory(std::string_view bytes, const std::array<char, 4> &hash_id) {
+    return Store(Database::openMemory(bytes, hash_id));
+}
 
 inline Database &Store::database() { return db_; }
 inline const Database &Store::database() const { return db_; }
+
+inline void Store::use_codec(const Codec &codec) {
+    xitdb_set_userdata(db_.rootCursor().raw().db, const_cast<Codec *>(&codec));
+}
 
 inline uint64_t Store::count() const { return ReadArrayList(db_.rootCursor()).count(); }
 
@@ -3005,7 +3087,7 @@ struct Walk {
     Entry entry() const {
         checkActive(tx);
         const KeyValuePair pair = current->readKeyValuePair();
-        return Entry{entryKey("entries", pair), Access::makeView(pair.valueCursor, tx)};
+        return Entry{entryKey("entries", *current, pair), Access::makeView(pair.valueCursor, tx)};
     }
 };
 
@@ -3238,11 +3320,11 @@ bool contains_fn::operator()(const Readable<S> &coll, const Key &key) const {
     case Tag::HashMap:
     case Tag::CountedHashMap:
         if (!key.is_name()) detail::badKey("contains", key, kind);
-        return cursor->readPath({path::hashMapGetKvPair(sha1(key.name()))}).has_value();
+        return cursor->readPath({path::hashMapGetKvPair(detail::hashName(*cursor, key.name()))}).has_value();
     case Tag::HashSet:
     case Tag::CountedHashSet:
         if (!key.is_name()) detail::badKey("contains", key, kind);
-        return cursor->readPath({path::hashMapGetKey(sha1(key.name()))}).has_value();
+        return cursor->readPath({path::hashMapGetKey(detail::hashName(*cursor, key.name()))}).has_value();
     case Tag::SortedMap:
         if (!key.is_name()) detail::badKey("contains", key, kind);
         return cursor->readPath({path::sortedMapGetKvPair(key.name())}).has_value();
@@ -3352,7 +3434,7 @@ template <class S>
 std::vector<std::string> keys_fn::operator()(const Readable<S> &coll) const {
     std::vector<std::string> out;
     detail::Walk walk = detail::walkEntries("keys", detail::readCursor(coll), detail::tokenOf(coll), nullptr, detail::Yield::Pair);
-    for (walk.advance(); !walk.done(); walk.advance()) out.push_back(detail::entryKey("keys", walk.current->readKeyValuePair()));
+    for (walk.advance(); !walk.done(); walk.advance()) out.push_back(detail::entryKey("keys", *walk.current, walk.current->readKeyValuePair()));
     return out;
 }
 
@@ -3421,8 +3503,8 @@ inline void addMember(const WriteCursor &set, std::string_view member) {
         set.writePath({path::sortedMapGetKey(member)});
         return;
     }
-    WriteCursor key = set.writePath({path::hashMapGetKey(sha1(member))});
-    if (key.slot().empty()) key.write(Bytes{member});
+    WriteCursor key = set.writePath({path::hashMapGetKey(hashName(set, member))});
+    if (key.slot().empty()) writeName(key, member);
 }
 
 /// The slot for `key` in an opened map, with the key stored.
@@ -3553,9 +3635,13 @@ Draft into(const Draft &coll, const V &source) {
         std::vector<std::string> members;
         for (; item; item = items.next()) {
             const ReadCursor member = fromSet ? item->readKeyValuePair().keyCursor : *item;
+            if (from.kind == Kind::Set && codecOf(member)) {
+                members.push_back(readName(member));
+                continue;
+            }
             const Kind kind = kindOf(member);
             if (kind != Kind::String) memberNotString("into", kind);
-            members.push_back(member.readBytes());
+            members.push_back(from.kind == Kind::SortedSet ? member.readBytes() : readName(member));
         }
         const WriteCursor set = openAt("into", coll, Tag::None);
         for (const std::string &member : members) addMember(set, member);
@@ -3585,7 +3671,7 @@ Draft merge(const Draft &coll, const V &source) {
         using M = std::map<std::string, Value, std::less<>>;
         const M &entries = from.kind == Kind::Map ? static_cast<const M &>(from.value->map()) : from.value->sorted_map();
         if (entries.empty()) return coll;
-        const WriteCursor map = openAt("merge", coll, Tag::CountedHashMap);
+        const WriteCursor map = openAt("merge", coll, countedAt(tx.current()) ? Tag::CountedHashMap : Tag::HashMap);
         for (const auto &[key, val] : entries) writeValue(putSlot(map, key), val);
         return coll;
     }
@@ -3593,11 +3679,11 @@ Draft merge(const Draft &coll, const V &source) {
     std::vector<std::pair<std::string, Slot>> entries;
     for (const ReadCursor &entry : from.cursor->iterator()) {
         const KeyValuePair pair = entry.readKeyValuePair();
-        entries.emplace_back(entryKey("merge", pair), pair.valueCursor.slot());
+        entries.emplace_back(entryKey("merge", entry, pair), pair.valueCursor.slot());
     }
     if (entries.empty()) return coll;
     if (inTransaction(source)) freeze(tx);
-    const WriteCursor map = openAt("merge", coll, Tag::CountedHashMap);
+    const WriteCursor map = openAt("merge", coll, countedAt(tx.current()) ? Tag::CountedHashMap : Tag::HashMap);
     for (const auto &[key, slot] : entries) putSlot(map, key).write(Data(slot));
     return coll;
 }
@@ -3615,7 +3701,7 @@ inline Draft dissoc_fn::operator()(const Draft &coll, const Key &key) const {
     if (kind == Kind::SortedMap) {
         map.writePath({path::sortedMapRemove(key.name())});
     } else {
-        map.writePath({path::hashMapRemove(sha1(key.name()))});
+        map.writePath({path::hashMapRemove(detail::hashName(map, key.name()))});
     }
     return coll;
 }
@@ -3629,7 +3715,7 @@ inline Draft disj_fn::operator()(const Draft &coll, const Key &member) const {
     if (kind == Kind::SortedSet) {
         set.writePath({path::sortedMapRemove(member.name())});
     } else {
-        set.writePath({path::hashMapRemove(sha1(member.name()))});
+        set.writePath({path::hashMapRemove(detail::hashName(set, member.name()))});
     }
     return coll;
 }
@@ -4071,9 +4157,6 @@ inline Value Edit::materialize() const {
         return Value(std::move(items));
     };
     auto set = [&](auto members) {
-        if (view) {
-            for (const auto &value : core::seq(*view)) members.insert(value.as<std::string>());
-        }
         changes_->each([&](const Key &key, const auto &) { members.insert(key.name()); });
         return Value(std::move(members));
     };
@@ -4082,8 +4165,8 @@ inline Value Edit::materialize() const {
     case Kind::SortedMap: return map(owned ? owned->sorted_map() : SortedMap{});
     case Kind::Vec: return sequence(owned ? owned->vec() : Vec{});
     case Kind::List: return sequence(owned ? owned->list() : List{});
-    case Kind::Set: return set(owned ? owned->set() : Set{});
-    case Kind::SortedSet: return set(owned ? owned->sorted_set() : SortedSet{});
+    case Kind::Set: return set(owned ? owned->set() : view->materialize().set());
+    case Kind::SortedSet: return set(owned ? owned->sorted_set() : view->materialize().sorted_set());
     default: detail::badKind("materialize", kind());
     }
 }

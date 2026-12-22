@@ -170,6 +170,7 @@ pub const Handle = struct {
     transaction_id: u64 = 0,
     callback_depth: usize = 0,
     unfinished_writers: usize = 0,
+    userdata: ?*anyopaque = null, // belongs to the caller
     db: union(xitdb.DatabaseKind) {
         memory: DB(.memory),
         file: DB(.file),
@@ -558,6 +559,14 @@ export fn xitdb_header(handle: *Handle, out: *HeaderInfo) void {
             .version = db.header.version,
         },
     }
+}
+
+export fn xitdb_set_userdata(handle: *Handle, userdata: ?*anyopaque) void {
+    handle.userdata = userdata;
+}
+
+export fn xitdb_userdata(handle: *const Handle) ?*anyopaque {
+    return handle.userdata;
 }
 
 // replication
